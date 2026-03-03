@@ -119,9 +119,9 @@ class SharedStagingBuffer:
 
     def get_slice(self, num_tokens: int) -> torch.Tensor:
         """Get a slice of the buffer for the given number of tokens."""
-        assert num_tokens <= self.max_tokens, (
-            f"Batch size {num_tokens} exceeds staging buffer max size {self.max_tokens}"
-        )
+        assert (
+            num_tokens <= self.max_tokens
+        ), f"Batch size {num_tokens} exceeds staging buffer max size {self.max_tokens}"
         return self.buffer[:num_tokens]
 
 
@@ -266,7 +266,9 @@ class SharedFullContext:
             return
 
         # FP8 block
-        if hasattr(layer, "w13_weight_scale_inv") and hasattr(layer, "w2_weight_scale_inv"):
+        if hasattr(layer, "w13_weight_scale_inv") and hasattr(
+            layer, "w2_weight_scale_inv"
+        ):
             self.is_fp8_quant = True
             self.is_fp8_channel_quant = False
             self.is_bf16_quant = False
@@ -724,8 +726,13 @@ class SharedFullContext:
         w13_p.set_(w13_p.view(num_experts, w13_k // 16, w13_n * (num_bits // 2)))
         w2_p.set_(w2_p.view(num_experts, w2_k // 16, w2_n * (num_bits // 2)))
 
-    def _prepare_weight_fp8(self, wrapper, original_layer=None, gpu_experts_mask=None,
-                            logical_to_gpu_index=None):
+    def _prepare_weight_fp8(
+        self,
+        wrapper,
+        original_layer=None,
+        gpu_experts_mask=None,
+        logical_to_gpu_index=None,
+    ):
         """Prepare FP8 block quant weights by writing from KT and copying to GPU.
 
         Pipeline: write(e+1) || copy(e) || postprocess(e-1)
@@ -764,7 +771,11 @@ class SharedFullContext:
         # Separate GPU experts (direct copy) from CPU experts (KT transfer)
         gpu_expert_ids = []
         cpu_expert_ids = []
-        if gpu_experts_mask is not None and original_layer is not None and logical_to_gpu_index is not None:
+        if (
+            gpu_experts_mask is not None
+            and original_layer is not None
+            and logical_to_gpu_index is not None
+        ):
             for e in range(num_experts):
                 if gpu_experts_mask[e].item():
                     gpu_expert_ids.append(e)
@@ -893,8 +904,13 @@ class SharedFullContext:
     # NOTE: DeepGemm ue8m0 conversion is not used in KT fallback path.
     # The conversion is handled separately in the normal weight loading path.
 
-    def _prepare_weight_fp8_channel(self, wrapper, original_layer=None, gpu_experts_mask=None,
-                                     logical_to_gpu_index=None):
+    def _prepare_weight_fp8_channel(
+        self,
+        wrapper,
+        original_layer=None,
+        gpu_experts_mask=None,
+        logical_to_gpu_index=None,
+    ):
         """Prepare FP8 per-channel quant weights by writing from KT and copying to GPU.
 
         Pipeline: write(e+1) || copy(e) || postprocess(e-1)
@@ -936,7 +952,11 @@ class SharedFullContext:
         # Separate GPU experts (direct copy) from CPU experts (KT transfer)
         gpu_expert_ids = []
         cpu_expert_ids = []
-        if gpu_experts_mask is not None and original_layer is not None and logical_to_gpu_index is not None:
+        if (
+            gpu_experts_mask is not None
+            and original_layer is not None
+            and logical_to_gpu_index is not None
+        ):
             for e in range(num_experts):
                 if gpu_experts_mask[e].item():
                     gpu_expert_ids.append(e)
@@ -1062,8 +1082,13 @@ class SharedFullContext:
 
         torch.cuda.current_stream(device).wait_stream(post_stream)
 
-    def _prepare_weight_bf16(self, wrapper, original_layer=None, gpu_experts_mask=None,
-                             logical_to_gpu_index=None):
+    def _prepare_weight_bf16(
+        self,
+        wrapper,
+        original_layer=None,
+        gpu_experts_mask=None,
+        logical_to_gpu_index=None,
+    ):
         """Prepare BF16/unquantized weights by writing from KT and copying to GPU.
 
         Pipeline: write(e+1) || copy(e) || postprocess(e-1)
@@ -1101,7 +1126,11 @@ class SharedFullContext:
         # Separate GPU experts (direct copy) from CPU experts (KT transfer)
         gpu_expert_ids = []
         cpu_expert_ids = []
-        if gpu_experts_mask is not None and original_layer is not None and logical_to_gpu_index is not None:
+        if (
+            gpu_experts_mask is not None
+            and original_layer is not None
+            and logical_to_gpu_index is not None
+        ):
             for e in range(num_experts):
                 if gpu_experts_mask[e].item():
                     gpu_expert_ids.append(e)
@@ -1214,8 +1243,14 @@ class SharedFullContext:
 
         torch.cuda.current_stream(device).wait_stream(post_stream)
 
-    def load(self, layer_idx, wrapper, original_layer=None, gpu_experts_mask=None,
-             logical_to_gpu_index=None):
+    def load(
+        self,
+        layer_idx,
+        wrapper,
+        original_layer=None,
+        gpu_experts_mask=None,
+        logical_to_gpu_index=None,
+    ):
         """Load weights from disk to GPU via shared memory.
 
         Args:
@@ -1239,14 +1274,17 @@ class SharedFullContext:
         # Select appropriate prepare_weight method based on quantization type
         # FP8/BF16 methods support GPU expert optimization; INT4 uses full CPU pipeline
         if self.is_fp8_quant:
-            self._prepare_weight_fp8(wrapper, original_layer, gpu_experts_mask,
-                                     logical_to_gpu_index)
+            self._prepare_weight_fp8(
+                wrapper, original_layer, gpu_experts_mask, logical_to_gpu_index
+            )
         elif self.is_fp8_channel_quant:
-            self._prepare_weight_fp8_channel(wrapper, original_layer, gpu_experts_mask,
-                                             logical_to_gpu_index)
+            self._prepare_weight_fp8_channel(
+                wrapper, original_layer, gpu_experts_mask, logical_to_gpu_index
+            )
         elif self.is_bf16_quant:
-            self._prepare_weight_bf16(wrapper, original_layer, gpu_experts_mask,
-                                      logical_to_gpu_index)
+            self._prepare_weight_bf16(
+                wrapper, original_layer, gpu_experts_mask, logical_to_gpu_index
+            )
         else:
             # INT4 Marlin format: write(e+1) || copy(e) || postprocess(e-1)
             self._prepare_weight_int4(wrapper)
@@ -1322,7 +1360,8 @@ def generate_uniform_masks(
 
     # Identify MoE layers
     moe_layers = [
-        i for i in range(num_layers)
+        i
+        for i in range(num_layers)
         if i >= first_k_dense_replace and i % moe_layer_freq == 0
     ]
     num_moe_layers = len(moe_layers)
@@ -1381,10 +1420,12 @@ def generate_random_masks(
 
     # Randomly select positions
     if len(moe_positions) > 0:
-        rng = torch.Generator(device='cpu')
+        rng = torch.Generator(device="cpu")
         rng.manual_seed(seed)
         num_to_select = min(num_gpu_experts, len(moe_positions))
-        selected_indices = torch.randperm(len(moe_positions), generator=rng, device='cpu')[:num_to_select]
+        selected_indices = torch.randperm(
+            len(moe_positions), generator=rng, device="cpu"
+        )[:num_to_select]
 
         for idx in selected_indices:
             layer_idx, expert_idx = moe_positions[idx]
@@ -1447,7 +1488,8 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
 
     # Count actual MoE layers
     num_moe_layers = sum(
-        1 for i in range(num_layers)
+        1
+        for i in range(num_layers)
         if i >= first_k_dense_replace and i % moe_layer_freq == 0
     )
     total_experts = num_moe_layers * num_experts
@@ -1478,7 +1520,9 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
             f"(= {server_args.kt_num_gpu_experts} × {num_moe_layers} MoE layers)"
         )
     else:
-        logger.warning("Either kt_num_gpu_experts or kt_gpu_experts_ratio is required but not set.")
+        logger.warning(
+            "Either kt_num_gpu_experts or kt_gpu_experts_ratio is required but not set."
+        )
         return None
 
     # Get GPU expert placement strategy
@@ -1524,7 +1568,9 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
                     f"model num_experts ({num_experts})"
                 )
             # Sum across buffer_size (dim0) to get total activation counts per expert
-            activation_freq = activation_counts.sum(dim=0).float()  # [num_layers, num_experts]
+            activation_freq = activation_counts.sum(
+                dim=0
+            ).float()  # [num_layers, num_experts]
             logger.info("Using frequency-based strategy with activation frequency data")
         else:
             # No activation frequency file, use zeros (uniform distribution)
@@ -1535,7 +1581,10 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
             activation_freq = torch.zeros(num_layers, num_experts, dtype=torch.float32)
             # For layers that are actually MoE layers, set uniform distribution
             for layer_idx in range(num_layers):
-                if layer_idx >= first_k_dense_replace and layer_idx % moe_layer_freq == 0:
+                if (
+                    layer_idx >= first_k_dense_replace
+                    and layer_idx % moe_layer_freq == 0
+                ):
                     activation_freq[layer_idx, :] = 1.0
 
         # Generate masks on rank 0
@@ -1552,8 +1601,11 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
         if tp_rank == 0:
             logger.info("Using front-loading strategy for GPU expert placement")
             masks = generate_front_loading_masks(
-                num_layers, num_experts, num_gpu_experts,
-                first_k_dense_replace, moe_layer_freq
+                num_layers,
+                num_experts,
+                num_gpu_experts,
+                first_k_dense_replace,
+                moe_layer_freq,
             )
         else:
             masks = torch.zeros(num_layers, num_experts, dtype=torch.bool, device="cpu")
@@ -1562,8 +1614,11 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
         if tp_rank == 0:
             logger.info("Using uniform strategy for GPU expert placement")
             masks = generate_uniform_masks(
-                num_layers, num_experts, num_gpu_experts,
-                first_k_dense_replace, moe_layer_freq
+                num_layers,
+                num_experts,
+                num_gpu_experts,
+                first_k_dense_replace,
+                moe_layer_freq,
             )
         else:
             masks = torch.zeros(num_layers, num_experts, dtype=torch.bool, device="cpu")
@@ -1572,8 +1627,12 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
         if tp_rank == 0:
             logger.info("Using random strategy for GPU expert placement (seed=42)")
             masks = generate_random_masks(
-                num_layers, num_experts, num_gpu_experts,
-                first_k_dense_replace, moe_layer_freq, seed=42
+                num_layers,
+                num_experts,
+                num_gpu_experts,
+                first_k_dense_replace,
+                moe_layer_freq,
+                seed=42,
             )
         else:
             masks = torch.zeros(num_layers, num_experts, dtype=torch.bool, device="cpu")
@@ -1591,8 +1650,7 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
         per_layer_gpu_experts = masks.sum(dim=1).cpu().tolist()
         for layer_idx, num_gpu in enumerate(per_layer_gpu_experts):
             is_moe_layer = (
-                layer_idx >= first_k_dense_replace
-                and layer_idx % moe_layer_freq == 0
+                layer_idx >= first_k_dense_replace and layer_idx % moe_layer_freq == 0
             )
             # Only log for actual MoE layers
             if is_moe_layer:
@@ -1609,13 +1667,18 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
             if i >= first_k_dense_replace and i % moe_layer_freq == 0
         )
         num_moe_layers = sum(
-            1 for i in range(num_layers)
+            1
+            for i in range(num_layers)
             if i >= first_k_dense_replace and i % moe_layer_freq == 0
         )
         logger.info(
             "Generated KT GPU experts masks using '%s' strategy: %d MoE layers (out of %d total layers) x %d experts, "
             "total GPU experts in MoE layers = %d",
-            strategy, num_moe_layers, num_layers, num_experts, total_moe_gpu_experts
+            strategy,
+            num_moe_layers,
+            num_layers,
+            num_experts,
+            total_moe_gpu_experts,
         )
 
     return _KT_GPU_EXPERTS_MASKS
@@ -1721,7 +1784,9 @@ def select_top_experts_from_batch(
     valid_ids = flat_ids[valid_mask]
 
     if valid_ids.numel() > 0:
-        expert_counts.index_add_(0, valid_ids, torch.ones_like(valid_ids, dtype=torch.int64))
+        expert_counts.index_add_(
+            0, valid_ids, torch.ones_like(valid_ids, dtype=torch.int64)
+        )
 
     # Select top num_gpu_experts by frequency
     # For ties, torch.topk with sorted=True will prefer earlier indices (deterministic)
@@ -1729,7 +1794,7 @@ def select_top_experts_from_batch(
         expert_counts,
         k=min(num_gpu_experts, num_experts),
         largest=True,
-        sorted=True  # Ensures deterministic tie-breaking
+        sorted=True,  # Ensures deterministic tie-breaking
     )
 
     # Sort selected indices for easier debugging and consistent ordering
@@ -1756,12 +1821,16 @@ def copy_experts_weights_int4(
         - w2_weight_packed: Packed INT4 weights for down projection
         - w2_weight_scale: FP16 scales for w2
     """
-    weight_names = ["w13_weight_packed", "w13_weight_scale", "w2_weight_packed", "w2_weight_scale"]
+    weight_names = [
+        "w13_weight_packed",
+        "w13_weight_scale",
+        "w2_weight_packed",
+        "w2_weight_scale",
+    ]
 
     # Build mapping: selected logical ID -> dst GPU index
     logical_to_dst_index = {
-        int(selected_experts[i].item()): i
-        for i in range(len(selected_experts))
+        int(selected_experts[i].item()): i for i in range(len(selected_experts))
     }
 
     for weight_name in weight_names:
@@ -1793,12 +1862,16 @@ def copy_experts_weights_fp8(
         - w2_weight: FP8 weights for down projection
         - w2_weight_scale_inv: FP32 inverse scales for w2
     """
-    weight_names = ["w13_weight", "w13_weight_scale_inv", "w2_weight", "w2_weight_scale_inv"]
+    weight_names = [
+        "w13_weight",
+        "w13_weight_scale_inv",
+        "w2_weight",
+        "w2_weight_scale_inv",
+    ]
 
     # Build mapping: selected logical ID -> dst GPU index
     logical_to_dst_index = {
-        int(selected_experts[i].item()): i
-        for i in range(len(selected_experts))
+        int(selected_experts[i].item()): i for i in range(len(selected_experts))
     }
 
     for weight_name in weight_names:
@@ -1832,8 +1905,7 @@ def copy_experts_weights_fp8_channel(
 
     # Build mapping: selected logical ID -> dst GPU index
     logical_to_dst_index = {
-        int(selected_experts[i].item()): i
-        for i in range(len(selected_experts))
+        int(selected_experts[i].item()): i for i in range(len(selected_experts))
     }
 
     for weight_name in weight_names:
@@ -1865,8 +1937,7 @@ def copy_experts_weights_bf16(
 
     # Build mapping: selected logical ID -> dst GPU index
     logical_to_dst_index = {
-        int(selected_experts[i].item()): i
-        for i in range(len(selected_experts))
+        int(selected_experts[i].item()): i for i in range(len(selected_experts))
     }
 
     for weight_name in weight_names:
@@ -1899,7 +1970,7 @@ def update_gpu_expert_mappings(
     num_gpu_experts = len(selected_experts)
 
     # Create new mask (CPU tensor)
-    gpu_experts_mask_cpu = torch.zeros(num_experts, dtype=torch.bool, device='cpu')
+    gpu_experts_mask_cpu = torch.zeros(num_experts, dtype=torch.bool, device="cpu")
     gpu_experts_mask_cpu[selected_experts.cpu()] = True
 
     # Create logical_to_gpu_index (CUDA tensor)
@@ -1977,7 +2048,9 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         self.gpu_method = gpu_method
         self.kt_config = kt_config
-        self.gpu_experts_mask = kt_config.gpu_experts_mask  # bool tensor [num_experts], on CPU
+        self.gpu_experts_mask = (
+            kt_config.gpu_experts_mask
+        )  # bool tensor [num_experts], on CPU
         self.num_gpu_experts = int(self.gpu_experts_mask.sum().item())
         self.override_num_local_experts = True
         self.gpu_method.num_gpu_experts = self.num_gpu_experts
@@ -2001,6 +2074,12 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         self.gpu_prefill_token_threshold = kt_config.gpu_prefill_token_threshold or 0
         self._full_init_args = None
         self.wrapper: Optional[KTMoEWrapper] = None
+
+        # flag used by the full-GPU fallback path; wrappers that do not provide
+        # a write-buffer API (e.g. Llamafile) cannot export their CPU weights
+        # back into the shared context, so we must disable automatic fallback.
+        # the check is computed later once the wrapper instance is created.
+        self._wrapper_supports_export: Optional[bool] = None
 
         # Dual-stream parallelism: cpu_stream for CPU expert operations,
         # main stream for GPU computation (initialized in create_weights)
@@ -2069,7 +2148,9 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         # Move mask and mapping tables to GPU for inference
         target_device = next(layer.parameters()).device
         self.gpu_experts_mask_cuda = self.gpu_experts_mask.to(device=target_device)
-        self.logical_to_gpu_index_cuda = self.logical_to_gpu_index.to(device=target_device)
+        self.logical_to_gpu_index_cuda = self.logical_to_gpu_index.to(
+            device=target_device
+        )
 
         # Initialize dual-stream for CPU-GPU parallelism (rank 0 only)
         if self.tp_rank == 0:
@@ -2102,6 +2183,20 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 max_deferred_experts_per_token=layer_max_deferred,
             )
 
+        # determine whether this wrapper implements the APIs used by
+        # SharedFullContext when populating the full-GPU layer
+        self._wrapper_supports_export = hasattr(
+            self.wrapper, "submit_write_weight_scale_to_buffer"
+        ) and hasattr(self.wrapper, "sync_write_weight_scale_to_buffer")
+        if not self._wrapper_supports_export:
+            # explicitly log the reason so users understand why the
+            # gpu_prefill_token_threshold check will be ignored later.
+            logger.info(
+                "KT wrapper %s does not support weight export; full-GPU "
+                "fallback disabled",
+                type(self.wrapper).__name__,
+            )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Process weights after loading from checkpoint.
 
@@ -2126,10 +2221,9 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 metadata is not None
                 and getattr(metadata, "physical_to_logical_map_cpu", None) is not None
             ):
-                physical_to_logical_map_cpu = (
-                    metadata.physical_to_logical_map_cpu[self.kt_config.layer_idx]
-                    .contiguous()
-                )
+                physical_to_logical_map_cpu = metadata.physical_to_logical_map_cpu[
+                    self.kt_config.layer_idx
+                ].contiguous()
             else:
                 # Fallback for setups without EPLB metadata: identity mapping.
                 physical_to_logical_map_cpu = torch.arange(
@@ -2303,6 +2397,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         if (
             self.gpu_prefill_token_threshold > 0
             and num_tokens >= self.gpu_prefill_token_threshold
+            and (self._wrapper_supports_export or False)
         ):
             ctx = self._build_full_context(layer)
 
@@ -2346,7 +2441,9 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         staging_buffer = None
         if self.tp_rank == 0 and self._cpu_stream is not None:
             # Use shared staging buffer (shared across all MoE layers to save GPU memory)
-            assert self._shared_staging_buffer is not None, "Shared staging buffer not initialized"
+            assert (
+                self._shared_staging_buffer is not None
+            ), "Shared staging buffer not initialized"
             staging_buffer = self._shared_staging_buffer.get_slice(x.shape[0])
 
             # Copy to staging buffer on main stream
@@ -2356,9 +2453,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             self._cpu_stream.wait_stream(torch.cuda.current_stream(x.device))
             with torch.cuda.stream(self._cpu_stream):
                 # Submit uses staging_buffer, so GPU can modify original x freely
-                self._submit_with_staged_input(
-                    layer, dispatch_output, staging_buffer
-                )
+                self._submit_with_staged_input(layer, dispatch_output, staging_buffer)
 
         # Step 2: Prepare GPU computation by masking and remapping expert IDs
         # CPU expert IDs are set to -1; GPU expert IDs are remapped to GPU weight indices
@@ -2470,10 +2565,18 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         # CUDA graph captures tensor memory addresses during decode phase, so we must update
         # in-place rather than replacing the tensor reference
         self.gpu_experts_mask = gpu_experts_mask_cpu  # CPU tensor, safe to replace
-        self.gpu_experts_mask_cuda.copy_(gpu_experts_mask_cpu)  # In-place update for CUDA graph
-        self.logical_to_gpu_index = logical_to_gpu_index_cuda.cpu()  # CPU version for weight loading
-        self.logical_to_gpu_index_cuda.copy_(logical_to_gpu_index_cuda)  # In-place update for CUDA graph
-        self.gpu_index_to_logical = gpu_index_to_logical_cpu  # CPU tensor, safe to replace
+        self.gpu_experts_mask_cuda.copy_(
+            gpu_experts_mask_cpu
+        )  # In-place update for CUDA graph
+        self.logical_to_gpu_index = (
+            logical_to_gpu_index_cuda.cpu()
+        )  # CPU version for weight loading
+        self.logical_to_gpu_index_cuda.copy_(
+            logical_to_gpu_index_cuda
+        )  # In-place update for CUDA graph
+        self.gpu_index_to_logical = (
+            gpu_index_to_logical_cpu  # CPU tensor, safe to replace
+        )
 
         # Step 4: Update KT wrapper (rank 0 only)
         if self.tp_rank == 0:
