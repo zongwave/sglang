@@ -227,10 +227,14 @@ def _wz_rec_dump():
     try:
         if _WZ_REC["logs"]:
             p = "/tmp/kt_routing_counts.pt"
+            n = len(_WZ_REC["logs"])
             torch.save({"logs": list(_WZ_REC["logs"]),
                         "total": sum(len(i) for _, i in _WZ_REC["logs"])}, p)
+            _WZ_REC["logs"].clear()   # WZ fix: must clear after dump, else every
+                                      # subsequent record re-saves the whole log
+                                      # (O(n^2) disk storms once threshold trips)
             logging.getLogger(__name__).info("WZ-route: dumped %d samples -> %s",
-                                             len(_WZ_REC["logs"]), p)
+                                             n, p)
     except Exception as e:
         logging.getLogger(__name__).error("WZ-route dump err %r", e)
 
