@@ -176,6 +176,44 @@ def _wz_layer_params(tag, layer):  # WZ(sm89) shape probe
 # ==== WZ frequency-mask machinery (backport of zongwave sglang-zw) ====
 _KT_MASK_GLOBAL = {}  # {"mask": [L,E]bool, "logical_to_gpu": [L,E]int32, "gpu_to_logical":[L,kge]int32}
 
+# ==== WZ dual-stream staging (backport of zongwave sglang-zw 2550L wrapper) ====
+# OFF by default; enabled when flag file /home/ft/kt34/kt_staged_enable exists
+# (env-free: sglang spawn filters scheduler env). Overlaps CPU submit/sync on a
+# dedicated CPU stream using a shared staging buffer. Capture-unsafe -> apply
+# falls back to legacy path during CUDA graph capture (must run with
+# --cuda-graph-max-bs-decode 0 to see decode benefit).
+class SharedStagingBuffer:
+    def __init__(self, max_tokens, hidden_size, dtype, device):
+        self.max_tokens = max_tokens
+        self.hidden_size = hidden_size
+        self.buffer = torch.empty((max_tokens, hidden_size), dtype=dtype, device=device)
+
+    def get_slice(self, num_tokens):
+        assert num_tokens <= self.max_tokens
+        return self.buffer[:num_tokens]
+
+
+_SHARED_STAGING_BUFFER = None
+_WZ_STAGED_FLAG = "/home/ft/kt34/kt_staged_enable"
+
+
+def _get_or_create_shared_staging_buffer(max_tokens, hidden_size, dtype, device):
+    global _SHARED_STAGING_BUFFER
+    if _SHARED_STAGING_BUFFER is None:
+        _SHARED_STAGING_BUFFER = SharedStagingBuffer(
+            max_tokens=max_tokens, hidden_size=hidden_size, dtype=dtype, device=device
+        )
+    return _SHARED_STAGING_BUFFER
+
+
+def _staged_flag_enabled() -> bool:
+    try:
+        import os as _o
+
+        return _o.path.exists(_WZ_STAGED_FLAG)
+    except Exception:
+        return False
+
 # ==== WZ routed-expert recorder (file-flag gated; scheduler env is filtered) ====
 _WZ_REC = {"enabled": None, "logs": []}
 _WZ_REC_FLAG = "/home/ft/kt34/route_enable"
@@ -347,6 +385,10 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         self._wz_mask_gpu = None
         self._wz_ltog_gpu = None
         self._wz_neg1 = None
+        self._use_staged = self.tp_rank == 0 and _staged_flag_enabled()
+        self._cpu_stream = None
+        self._sync_done_event = None
+        self._shared_staging_buffer = None
 
         # Store parameters needed for KT initialization
         self._layer_params = None
@@ -584,6 +626,46 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             x, torch.cuda.current_stream(x.device).cuda_stream
         )
 
+    def _ensure_staged_resources(self, x: torch.Tensor) -> None:
+        if self._shared_staging_buffer is not None:
+            return
+        max_tokens = int(
+            getattr(self.kt_config, "chunked_prefill_size", None) or 8192
+        )
+        self._cpu_stream = torch.cuda.Stream(device=x.device)
+        self._sync_done_event = torch.cuda.Event()
+        self._shared_staging_buffer = _get_or_create_shared_staging_buffer(
+            max_tokens=max_tokens,
+            hidden_size=int(x.shape[-1]),
+            dtype=x.dtype,
+            device=x.device,
+        )
+
+    def _submit_with_staged_input(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: "StandardDispatchOutput",
+        staged_hidden_states: torch.Tensor,
+    ) -> None:
+        if self.tp_rank != 0 or self.wrapper is None:
+            return
+        topk_output = dispatch_output.topk_output
+        topk_weights, topk_ids, _ = topk_output
+        self.wrapper.submit_forward(
+            staged_hidden_states,
+            topk_ids,
+            topk_weights,
+            torch.cuda.current_stream(staged_hidden_states.device).cuda_stream,
+        )
+
+    def _sync_with_staged_input(self, staged_hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.tp_rank != 0 or self.wrapper is None:
+            return torch.zeros_like(staged_hidden_states)
+        return self.wrapper.sync_forward(
+            staged_hidden_states,
+            torch.cuda.current_stream(staged_hidden_states.device).cuda_stream,
+        )
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -613,9 +695,29 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
+        n_tok = int(x.shape[0]) if x.dim() > 0 else 0
+        _staging = None
+        staged = (
+            self._use_staged
+            and self.tp_rank == 0
+            and n_tok > 0
+            and x.dim() == 2
+            and not torch.cuda.is_current_stream_capturing()
+            and n_tok
+            <= int(getattr(self.kt_config, "chunked_prefill_size", None) or 8192)
+        )
 
         # Step 1: Submit CPU expert computation (non-blocking)
-        if self.tp_rank == 0:
+        # staged path: copy to shared staging buffer on main stream, then submit
+        # on a dedicated CPU stream so the GPU apply can use the original x freely.
+        if staged:
+            self._ensure_staged_resources(x)
+            _staging = self._shared_staging_buffer.get_slice(n_tok)
+            _staging.copy_(x, non_blocking=True)
+            self._cpu_stream.wait_stream(torch.cuda.current_stream(x.device))
+            with torch.cuda.stream(self._cpu_stream):
+                self._submit_with_staged_input(layer, dispatch_output, _staging)
+        elif self.tp_rank == 0:
             self.submit(layer, dispatch_output)
 
         # Step 2: Prepare GPU computation by masking CPU expert IDs
@@ -657,7 +759,13 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         # Step 4: Synchronize CPU results and merge with GPU results
         output = gpu_combine_input.hidden_states
-        if self.tp_rank == 0:
+        if staged:
+            with torch.cuda.stream(self._cpu_stream):
+                cpu_output = self._sync_with_staged_input(_staging)
+                self._sync_done_event.record(self._cpu_stream)
+            torch.cuda.current_stream(x.device).wait_event(self._sync_done_event)
+            output = output + cpu_output
+        elif self.tp_rank == 0:
             cpu_output = self.sync(x)
             output = output + cpu_output
 

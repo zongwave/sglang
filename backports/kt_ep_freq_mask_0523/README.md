@@ -24,3 +24,15 @@ Applied to `.31` production (DeepSeek-V4.1-Flash-1017, kt-method LLAMAFILE, TP2,
 ## Analysis tooling
 - /tmp/analyze_routing.py      : routing stats + coverage curves
 - /tmp/gen_mask.py             : build mask.pt for a chosen per-layer kge
+
+## Dual-stream staging (OFF by default) — 2026-12-25
+Backported the zongwave 2550L wrapper's within-layer CPU/GPU overlap into
+`kt_ep_wrapper.py` (792L, commit below). Enabled only when flag file
+`/home/ft/kt34/kt_staged_enable` exists (env-free; sglang spawn filters env).
+Mechanism: copy input to a shared staging buffer on the main stream, submit CPU
+MoE on a dedicated `_cpu_stream`, run GPU apply on main stream in parallel,
+sync on cpu_stream + event, merge. Capture-unsafe -> falls back to legacy when
+`torch.cuda.is_current_stream_capturing()`; to see decode benefit run with
+`--cuda-graph-max-bs-decode 0`. NOT yet validated on board.
+Note: this overlaps within a layer; true cross-layer pipelining would need
+model-forward restructuring (submit layer L+1 CPU before GPU apply of layer L).
