@@ -176,12 +176,57 @@ def _wz_layer_params(tag, layer):  # WZ(sm89) shape probe
 # ==== WZ frequency-mask machinery (backport of zongwave sglang-zw) ====
 _KT_MASK_GLOBAL = {}  # {"mask": [L,E]bool, "logical_to_gpu": [L,E]int32, "gpu_to_logical":[L,kge]int32}
 
+# ==== WZ routed-expert recorder (file-flag gated; scheduler env is filtered) ====
+_WZ_REC = {"enabled": None, "logs": []}
+_WZ_REC_FLAG = "/home/ft/kt34/route_enable"
+
+def _wz_rec_enabled():
+    if _WZ_REC["enabled"] is None:
+        _WZ_REC["enabled"] = _os.path.exists(_WZ_REC_FLAG)
+    return _WZ_REC["enabled"]
+
+def _wz_rec_dump():
+    try:
+        if _WZ_REC["logs"]:
+            p = "/tmp/kt_routing_counts.pt"
+            torch.save({"logs": list(_WZ_REC["logs"]),
+                        "total": sum(len(i) for _, i in _WZ_REC["logs"])}, p)
+            logging.getLogger(__name__).info("WZ-route: dumped %d samples -> %s",
+                                             len(_WZ_REC["logs"]), p)
+    except Exception as e:
+        logging.getLogger(__name__).error("WZ-route dump err %r", e)
+
+def _wz_rec_record(layer_id, topk_ids):
+    try:
+        if not _wz_rec_enabled():
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        ids = topk_ids.detach().reshape(-1)
+        m = (ids >= 0) & (ids < 384)
+        ids = ids[m]
+        n = ids.numel()
+        if n == 0:
+            return
+        _WZ_REC["logs"].append((int(layer_id), [int(v) for v in ids.tolist()]))
+        if len(_WZ_REC["logs"]) >= 60000:
+            _wz_rec_dump()
+    except Exception as e:
+        logging.getLogger(__name__).debug("WZ-route rec err %r", e)
+
 def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> None:
     if _KT_MASK_GLOBAL:
         return
     import os as _os
     from sglang.srt.runtime_context import get_exec
     mask_path = _os.environ.get("KT_MASK_PATH")
+    if not mask_path:
+        # sglang spawn filters shell env for scheduler subprocs, so also fall
+        # back to a fixed well-known path for production deployment.
+        for cand in ("/home/ft/kt34/kt_mask.pt", "/data/kt_mask.pt"):
+            if _os.path.exists(cand):
+                mask_path = cand
+                break
     if mask_path and _os.path.exists(mask_path):
         try:
             data = torch.load(mask_path, map_location="cpu", weights_only=False)
@@ -576,6 +621,10 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         # Step 2: Prepare GPU computation by masking CPU expert IDs
         # CPU expert IDs (>= num_gpu_experts) are set to -1 so GPU kernel skips them
         topk_ids = topk_output.topk_ids
+        if self.tp_rank == 0:
+            _wz_rec_record(
+                self.layer_idx if hasattr(self, "layer_idx") else -1, topk_ids
+            )
         if self._wz_mask_gpu is not None and self._wz_ltog_gpu is not None:
             masked_topk_ids = mask_and_remap_expert_ids(
                 topk_ids, self._wz_mask_gpu, self._wz_ltog_gpu, self._wz_neg1
