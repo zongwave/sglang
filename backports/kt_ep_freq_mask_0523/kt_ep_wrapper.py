@@ -292,6 +292,11 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         # KT wrapper will be initialized in create_weights
         self.wrapper: Optional[KTMoEWrapper] = None
+        self._wz_mask = None
+        self._wz_ltog = None
+        self._wz_gtol = None
+        self._wz_mask_gpu = None
+        self._wz_ltog_gpu = None
 
         # Store parameters needed for KT initialization
         self._layer_params = None
@@ -368,6 +373,18 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         self._wz_mask = self.kt_config.gpu_experts_mask
         self._wz_ltog = self.kt_config.logical_to_gpu_index
         self._wz_gtol = self.kt_config.gpu_index_to_logical
+        # Pre-move mask/maps to CUDA: apply() must not do H2D copies during CUDA
+        # graph capture (capture disallows non-pinned host->device copies).
+        try:
+            _dev = next(layer.parameters()).device
+        except Exception:
+            _dev = None
+        if _dev is not None and _dev.type == "cuda":
+            self._wz_mask_gpu = self._wz_mask.to(_dev) if self._wz_mask is not None else None
+            self._wz_ltog_gpu = self._wz_ltog.to(_dev) if self._wz_ltog is not None else None
+        else:
+            self._wz_mask_gpu = self._wz_mask
+            self._wz_ltog_gpu = self._wz_ltog
         if self.tp_rank == 0 and self.num_gpu_experts < num_experts:
             self.wrapper = KTMoEWrapper(
                 layer_idx=self.kt_config.layer_idx,
@@ -552,9 +569,9 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         # Step 2: Prepare GPU computation by masking CPU expert IDs
         # CPU expert IDs (>= num_gpu_experts) are set to -1 so GPU kernel skips them
         topk_ids = topk_output.topk_ids
-        if self._wz_mask is not None and self._wz_ltog is not None:
+        if self._wz_mask_gpu is not None and self._wz_ltog_gpu is not None:
             masked_topk_ids = mask_and_remap_expert_ids(
-                topk_ids, self._wz_mask, self._wz_ltog
+                topk_ids, self._wz_mask_gpu, self._wz_ltog_gpu
             )
         else:
             masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
