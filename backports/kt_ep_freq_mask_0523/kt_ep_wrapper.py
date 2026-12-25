@@ -247,7 +247,7 @@ def _wz_rec_record(layer_id, topk_ids):
         if n == 0:
             return
         _WZ_REC["logs"].append((int(layer_id), [int(v) for v in ids.tolist()]))
-        if len(_WZ_REC["logs"]) >= 60000:
+        if len(_WZ_REC["logs"]) >= 3000 or _WZ_REC["total"] >= 200000:
             _wz_rec_dump()
     except Exception as e:
         logging.getLogger(__name__).debug("WZ-route rec err %r", e)
