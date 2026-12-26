@@ -25,3 +25,8 @@ C. 单 rank peer reduce 替换边界 2-rank NCCL-SHM（P2P D2D 52µs/5KB 已测�
 ## 产物
 - count_collectives.py: 解析 trace.*.json 里的 ncclDevKernel_AllReduce 计数脚本（替代手工 grep）
 - 分析依据: HANDOFF.md + /tmp/wzdecode/trace_r?_*.json + #344 Redmine journal
+
+## 运维缓解（无需改代码即可用）
+- /health 长 prefill 饿死: 现役 wy 任务超长 prefill 期间 /health 排队超时（已确诊为"health 生成请求排队"预期行为）。
+  官方 env `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false` → /health 直返 200（跳过生成）。
+  默认 True（发 1-token 探活）。维护窗重启可加（run_server_34.sh）。代码已含（http_server.py:501）。

@@ -11,6 +11,9 @@ def main(path):
         data = json.load(f)
     # handle both torch profiler export format v1 / chrome trace
     events = data if isinstance(data, list) else data.get("traceEvents", data.get("events", []))
+    # torch.profiler.tensorboard_trace_handler / .export_chrome_trace → {"traceEvents":[...]}
+    if not events and isinstance(data, dict):
+        events = data.get("trace", {}).get("traceEvents", [])
     c = Counter()
     graph_launch = 0
     for e in events:
