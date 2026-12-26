@@ -1,59 +1,82 @@
 #!/usr/bin/env python3
-"""D1: get_pp_indices 切分单元验证（纯 CPU, 无 GPU/分布式依赖）.
+"""D1: get_pp_indices 切分验证（直接调用生产实现, 纯 CPU 无分布式 init）.
 
-验证 40 层 (candidate_source=20) 在 pp_size=2 下:
-  1. 默认均分: 20/20 (start=0,end=20 | start=20,end=40)
-  2. SGLANG_PP_LAYER_PARTITION 自定义: 16/24, 24/16, 20,20
-断言: 切分连续、覆盖 [0,40)、无需 PP>层数; 对标 GitHub #1 的切分点 16/20/24 候选。
+按 GitHub #1 独立审查补充（2026-12-26）修正：
+  - 不再内联复制 get_pp_indices 逻辑（避免测试副本与生产逻辑漂移）；
+  - 通过 importlib 直接加载 sglang/srt/distributed/utils.py 的生产函数单文件
+    （绕开 distributed/__init__ 的 NCCL/parallel_state 重导入, 保持可离线跑）；
+  - 补充生产实现的校验路径负向测试（partition 数与和必须匹配）。
+
+验证: 40 层 pp_size=2 默认 20/20; 自定义 16/24/20,20; 非整除 7/3; 负向错误路径。
 """
-import os, sys
+import importlib.util
+import os
+import sys
+import tempfile
 
-pas="inline"
-# 直接内联读取 get_pp_indices 逻辑（避免拉起分布式）
-def get_pp_indices(num_hidden_layers, pp_rank, pp_size):
-    partition_list_str = os.getenv("SGLANG_PP_LAYER_PARTITION", None)
-    if partition_list_str is not None:
-        partitions = [int(l) for l in partition_list_str.split(",")]
-        start_layer = sum(partitions[:pp_rank])
-        end_layer = start_layer + partitions[pp_rank]
-    else:
-        base_layers = num_hidden_layers // pp_size
-        remainder = num_hidden_layers % pp_size
-        if pp_rank >= pp_size - remainder:
-            partitions_without_extra_layer = pp_size - remainder
-            start_layer = pp_rank * (base_layers + 1) - partitions_without_extra_layer
-            end_layer = start_layer + (base_layers + 1)
-        else:
-            start_layer = pp_rank * base_layers
-            end_layer = start_layer + base_layers
-    return (start_layer, end_layer)
 
-def check(num_layers, pp_size, partitions=None, label=""):
-    old = os.environ.get("SGLANG_PP_LAYER_PARTITION")
-    if partitions is not None:
-        os.environ["SGLANG_PP_LAYER_PARTITION"] = ",".join(map(str, partitions))
-    else:
-        os.environ.pop("SGLANG_PP_LAYER_PARTITION", None)
-    ranges = []
-    for r in range(pp_size):
-        s, e = get_pp_indices(num_layers, r, pp_size)
-        ranges.append((s, e))
-    if old is not None:
-        os.environ["SGLANG_PP_LAYER_PARTITION"] = old
-    else:
-        os.environ.pop("SGLANG_PP_LAYER_PARTITION", None)
-    # 验证连续
-    ok = ranges[0][0] == 0 and ranges[-1][1] == num_layers
-    for i in range(1, pp_size):
-        ok = ok and ranges[i][0] == ranges[i - 1][1]
-    sizes = [e - s for s, e in ranges]
-    print(f"{label:28s} ranges={ranges} sizes={sizes} contiguous={'Y' if ok else 'N'}")
-    return ok
+def load_real_get_pp_indices():
+    """Load the production get_pp_indices from its module file (no pkg init)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    # backports/d1_pp_split -> repo/python/sglang/srt/distributed/utils.py
+    repo = os.path.abspath(os.path.join(here, "..", "..", "..", ".."))
+    candidates = [
+        os.path.join(repo, "python", "sglang", "srt", "distributed", "utils.py"),
+        os.path.join(here, "..", "..", "python", "sglang", "srt", "distributed", "utils.py"),
+    ]
+    path = next((p for p in candidates if os.path.exists(p)), None)
+    assert path is not None, f"production utils.py not found under {candidates}"
+    spec = importlib.util.spec_from_file_location("_sglang_prod_dist_utils", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert hasattr(mod, "get_pp_indices"), "production get_pp_indices missing"
+    return mod.get_pp_indices
 
-fails = 0
-fails += 0 if check(40, 2, None, "默认(40/2=20)") else 1
-fails += 0 if check(40, 2, [20, 20], "partition=20,20 (layer20劈)") else 1
-fails += 0 if check(40, 2, [16, 24], "partition=16,24 (#1 16)") else 1
-fails += 0 if check(40, 2, [24, 16], "partition=24,16 (#1 24)") else 1
-fails += 0 if check(40, 2, [10, 30], "partition=10,30") else 1
-print("ALL OK" if fails == 0 else f"{fails} FAILS")
+
+def main() -> int:
+    gppi = load_real_get_pp_indices()
+    RUN = {0: (0, 3), 1: (3, 5), 2: (5, 7)}            # 7 layers pp=3, uneven
+    EXPECT = {0: (0, 2), 1: (2, 4), 2: (4, 7)}        # last partition gets extra
+    cases = []
+    # 1) 默认均分 40/2
+    cases.append(("40/2 default", gppi(40, 0, 2), (0, 20)))
+    cases.append(("40/2 rank1", gppi(40, 1, 2), (20, 40)))
+    # 2) 自定义 16/24, 24/16, 20,20
+    os.environ["SGLANG_PP_LAYER_PARTITION"] = "16,24"
+    cases.append(("16/24 r0", gppi(40, 0, 2), (0, 16)))
+    cases.append(("16/24 r1", gppi(40, 1, 2), (16, 40)))
+    os.environ["SGLANG_PP_LAYER_PARTITION"] = "24,16"
+    cases.append(("24/16 r0", gppi(40, 0, 2), (0, 24)))
+    cases.append(("24/16 r1", gppi(40, 1, 2), (24, 40)))
+    os.environ["SGLANG_PP_LAYER_PARTITION"] = "20,20"
+    cases.append(("20/20", gppi(40, 0, 2), (0, 20)))
+    # 3) 非整除 7/3 余数分配
+    os.environ.pop("SGLANG_PP_LAYER_PARTITION", None)
+    for r in (0, 1, 2):
+        cases.append((f"7/3 r{r}", gppi(7, r, 3), EXPECT[r]))
+    fails = 0
+    for name, got, exp in cases:
+        ok = got == exp
+        print(f"  [{'OK' if ok else 'FAIL'}] {name}: got={got} exp={exp}")
+        if not ok:
+            fails += 1
+    # 4) 负向: 生产实现校验路径
+    os.environ["SGLANG_PP_LAYER_PARTITION"] = "16,16"
+    try:
+        gppi(40, 0, 2)
+        print("  [FAIL] 16,16 (sum!=40) did not raise"); fails += 1
+    except ValueError:
+        print("  [OK] 16,16 sum-mismatch raises")
+    os.environ["SGLANG_PP_LAYER_PARTITION"] = "20,20,20"
+    try:
+        gppi(40, 0, 3)
+        print("  [FAIL] len!=pp_size did not raise"); fails += 1
+    except ValueError:
+        print("  [OK] partition-count mismatch raises")
+    os.environ.pop("SGLANG_PP_LAYER_PARTITION", None)
+    print("==>", "ALL PASS" if fails == 0 else f"{fails} FAILURES")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

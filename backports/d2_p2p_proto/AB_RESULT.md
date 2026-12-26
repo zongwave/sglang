@@ -19,9 +19,12 @@
 数值对拍：D2 send/recv 逐轮 maxdiff≈0 vs NCCL（numeric_correct=Y），正确性无虞。
 
 ## 结论（钉死）
-1. **D2 原型 `dist.send/recv` 在同类 aarch64 上比单次融合 NCCL allreduce 慢 ~1.7×**。
+1. **D2 原型 `dist.send/recv` 在 aarch64+2×L40S 传输路径上比单次融合 NCCL allreduce 慢 ~1.7×**（范围限定，勿外推）。
    root cause：send+recv 各 1 次全量传输 = 2 跳，都走同一 host-SHM 地板（~0.7ms 级）；
    并未使用 cudaMemcpyPeer（52µs）路径。若用其替换 .34 的 87 个/step allreduce ⇒ decode 反而更慢。
+   **结论范围（按 GitHub #2 独立审查补充）**：该结论只否定“当前 D2 实现/路径在 aarch64+2×L40S 相对融合 NCCL 的收益主张”，
+   不扩展到“P2P 普遍无价值”，也不直接推断 H100/L20 上的结果（P2P 图内不可用是另一独立事实，
+   不等于所有 GPU/驱动/架构组合均不可用）。重开条件=目标部署硬件 + 真 Decode Graph 内可用 + 端到端 AB 正收益。
 2. **raw P2P 理论 ~1.4×（0.5 vs 0.7ms）真实存在**，但需入 CUDA decode 图；
    aarch64 图捕获对 P2P 会 `cudaErrorStreamCaptureInvalidated`（HANDOFF 12-25 实证，physical D2D copy 同样崩）
    ⇒ .34 decode 图内不可达。图外（eager/prefill）用 P2P 收益有限且非 decode 墙。
