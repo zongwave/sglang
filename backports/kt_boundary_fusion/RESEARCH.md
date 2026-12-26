@@ -58,3 +58,28 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   不是"纯配置"，改动面/风险≈重新设计并行布局；且本机 host-SHM 无 NVLink，a2a 的 token 交换可能同样贵。
 - **结论**：候选A（a2a 系）在本部署不可用，闭。候选B（`_can_fuse_ffn_mhc` fused-MoE，留在 TP2 + a2a=none）仍唯一。
 - 产物：/home/ft/kt31/candA_20261226_135655.out（assert 全栈）+ run31_candA.sh
+
+## 候选B 定论（2026-12-26 14:2x UTC）— fused-post 是 Blackwell-only，本机不可达
+- `fused_mhc_tp_ok(tp_size)` = tp_size ∈ (2,4) ⇒ **TP2 满足**。
+- `can_fuse_post(cfg)`（deepseek_v4_mhc.py）要求：
+  `get_platform().is_blackwell AND pre_from_prev AND mult==4 AND hidden==5120 AND attn_dp==1 AND not cp_prefill`
+  ⇒ **`is_blackwell` 是硬门**：
+  - .34 = H100 = Hopper sm90 (9,0) → is_blackwell=False
+  - .31 = L20 = Ada sm89 (8,9) → is_blackwell=False（实测 torch capability (8,9)）
+  ⇒ `_can_fuse_ffn_mhc` 恒 False ⇒ MoE post-experts 独立 allreduce（每层第 2 个 collective）无法融合。
+- **给 wuyi 的候选B实现面**：为 **sm90/sm89 新增 fused-post kernel**（现 fused_mxp8 producer 等只走 Blackwell），
+  或把 MoE post-experts sum 以 AttnOutput 同款 defer 机制并入边界 combine（把每层第 2 个 reduce 延到层末与 attn 合并）。
+  属 kernel/boundary 生产实现（wuyi 域），F1 工程，非配置开关。
+
+## 终局收敛（软件空间，已全部带证据）
+| 杠杆 | 阻断点（证据） |
+|---|---|
+| D1/PP2 | golden FAIL + .31 更慢（engram/pre-mix 语义） |
+| 候选A flashinfer a2a | args 拒：attn_dp==tp（DP-attention 架构） |
+| 候选B fused_mhc_tp | Blackwell-only can_fuse_post，H100/L20 不可达；需 sm90 fused-post kernel |
+| DSpark | kt draft MoE 128v384 维度不兼容 |
+| custom-AR / P2P 图内 / TP1 / mask / staging / deferred | 均实测关闭（崩/无效/不支持） |
+| 硬件 NVLink | 消除 host-SHM allreduce 地板（非软件） |
+
+40+ 现实路径（非配置）：(a) sm90 fused-post kernel（wuyi）；(b) .34 安静窗 nsys 归因/rank 重均衡；
+(c) 硬件 NVLink/IB。当前资源下无可执行配置杠杆，目标保持 active。
