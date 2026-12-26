@@ -23,6 +23,7 @@ python3 bench34_remote_fast.py  # 3 轮, 读 gen-throughput 行 → 更新基线
 | E2 | chunked_prefill 8192→4096 | `--chunked-prefill-size 4096` | 冷 prefill TTFT 87s→~30-50s | 低-中 | 长 ctx 并发 prefill 优先 |
 | E2b | prefill-decode 交错 | `--prefill-decode-interval N`(已实装 scheduler.py:1353) | 并发下 TTFT/prefill 饥饿缓解 | 低 | 并发压测(非单流 decode 墙) |
 | E3 | D1: pp_size=2 首探 | `--tp 1 --pp 2 --language-model-only True` + D1 pre-mix 补丁 | 87→~1 交接/步, 理论 60-120 | 高(预-mix 交接全新, 需 golden) | 能 boot + golden 一致才推进 |
+| E5 | **DSpark/NextN 投机解码**（最高 EV 候选, 已核可纯配置启用） | `--speculative-algorithm dspark --speculative-num-steps 4 --speculative-dspark-block-size 5`(sps/confidence 文件可选, 无则回退默认) | 每 accepted draft token 省一次 87-allreduce 全步 → 每 token 平均 AR 数≈87/accept, 实测 decode 22-25→~35-55 | 中(kt+dspark 兼容性/accept 率未知) | 启动成功 + 生成正确 + tps 提升 |
 | E4 | decode graph eager 对照 | `--cuda-graph-max-bs-decode 0` | 量化图 replay 开销 | 低 | 记录, 不期望更快 |
 
 ## 3. D1 最小补丁规格（E3 前置, 勿盲改现役）
