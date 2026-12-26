@@ -1477,7 +1477,17 @@ class RowParallelLinear(LinearBase):
             output_parallel = self.quant_method.apply(self, input_parallel, bias=bias_)
 
         if self.reduce_results and self.tp_size > 1 and not skip_all_reduce:
-            if self.use_dp_attention_reduce:
+            from sglang.srt.layers.wz_peer.peer_allreduce import (
+                enabled as _wz_peer_enabled,
+                peer_allreduce_2rank,
+            )
+            if _wz_peer_enabled() and self.tp_size == 2:
+                # D2 P2P prototype: eager path only (env SGLANG_WZ_P2P_REDUCE=1)
+                assert not torch.cuda.is_graph_capturing(), (
+                    "wz peer reduce not safe under CUDA graph capture"
+                )
+                output = peer_allreduce_2rank(output_parallel, get_tp_group())
+            elif self.use_dp_attention_reduce:
                 output = get_attention_tp_group().all_reduce(output_parallel)
             else:
                 output = tensor_model_parallel_all_reduce(output_parallel)

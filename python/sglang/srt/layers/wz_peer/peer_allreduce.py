@@ -1,0 +1,63 @@
+"""D2 P2P single-boundary prototype (env-gated, default OFF).
+
+Replaces the NCCL all_reduce on a ColumnParallelLinear output with a 2-rank
+peer (P2P) reduce for the .34 H100-PCIe host-SHM case:
+  - Eager path only first (CUDA graph capture on aarch64 already shown to
+    invalidate on P2P; see HANDOFF).
+  - rank 0 sends its half -> rank 1; rank 1 adds and sends sum back; or simpler
+    symmetric exchange of halves followed by local add.
+Primary purpose: measure whether replacing NCCL-SHM (~0.35-0.5ms) with P2P
+(~52us / 5KB D2D) reduces per-step latency on a single boundary, per GitHub
+review #2 (minimal one-boundary prototype, numerical + graph + soak gates).
+
+Gate: SGLANG_WZ_P2P_REDUCE=1 (default off). Never touched when off.
+"""
+import os
+import torch
+
+_ENABLED = os.environ.get("SGLANG_WZ_P2P_REDUCE", "0") == "1"
+_NUM_VERIFIED = 0
+
+
+def enabled() -> bool:
+    return _ENABLED
+
+
+def peer_allreduce_2rank(x: torch.Tensor, group) -> torch.Tensor:
+    """2-rank allreduce via peer memory copy + local add.
+
+    group is a torch.distributed ProcessGroup; expected world size 2.
+    Only used on the eager (non-CUDA-graph) path in this first prototype.
+    """
+    # NOTE: capture-invalidated on aarch64 in graph; caller must ensure eager.
+    torch.cuda.synchronize()
+    rank = group.rank()
+    world = group.size()
+    assert world == 2, "wz peer reduce prototype assumes world_size=2"
+    peer = 1 - rank
+    local = x.clone()  # avoid in-place aliasing
+    # document-level global rank for checking P2P access
+    global_rank = group.rank()
+    if not torch.cuda.can_device_access_peer(peer, global_rank):
+        # fallback to NCCL if P2P not usable at this boundary
+        from sglang.srt.distributed import tensor_model_parallel_all_reduce as _n
+        return _n(x)
+    # exchange full tensor to peer; each rank now has peer's contribution,
+    # local add gives the all-reduce result on both ranks.
+    recv = torch.empty_like(x)
+    group.send_recv(x, recv, src=peer, dst=peer)  # symmetric exchange
+    torch.cuda.synchronize()
+    result = local + recv
+    return result
+
+
+def tensor_model_parallel_all_reduce(x: torch.Tensor) -> torch.Tensor:
+    # local shim to resolve fallback import at runtime
+    from sglang.srt.distributed import tensor_model_parallel_all_reduce as _n
+
+    return _n(x)
+
+
+def maybe_set_num_verified(n: int) -> None:
+    global _NUM_VERIFIED
+    _NUM_VERIFIED = n
