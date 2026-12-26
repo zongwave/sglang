@@ -49,3 +49,12 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 ## 状态
 - 未做真机实验（.31 基线在恢复 / .34 无窗）。
 - 与 D1-pp2 对比：本方案留在 TP2，无 pipeline/engram 跨 rank 语义问题 ⇒ golden gate 干净，EV 更高。
+
+## 候选A实测（2026-12-26 14:0x UTC，.31 快速 args 门禁）— ❌ 关闭
+- 尝试 `--moe-a2a-backend flashinfer`（TP2, GPU6,7/30001, run31_candA.sh）→ **启动 40s 内被 args 校验拒绝**：
+  `AssertionError: Flashinfer MoE A2A requires --attn-dp-size equal to --tp-size (except Muse Spark TP4/EP4/TP8/EP8)`
+  （srt/arg_groups/moe_hook.py handle_a2a_moe @ :475；现役 attn_dp=1, tp=2）
+- **含义**：flashinfer a2a 要 attn_dp_size==tp_size=2 ⇒ 等于切到 **DP-attention 架构**（token 分片+跨 rank KV/一次性交换），
+  不是"纯配置"，改动面/风险≈重新设计并行布局；且本机 host-SHM 无 NVLink，a2a 的 token 交换可能同样贵。
+- **结论**：候选A（a2a 系）在本部署不可用，闭。候选B（`_can_fuse_ffn_mhc` fused-MoE，留在 TP2 + a2a=none）仍唯一。
+- 产物：/home/ft/kt31/candA_20261226_135655.out（assert 全栈）+ run31_candA.sh
