@@ -36,9 +36,11 @@ def peer_allreduce_2rank(x: torch.Tensor, group) -> torch.Tensor:
     assert world == 2, "wz peer reduce prototype assumes world_size=2"
     peer = 1 - rank
     local = x.clone()  # avoid in-place aliasing
-    # document-level global rank for checking P2P access
-    global_rank = group.rank()
-    if not torch.cuda.can_device_access_peer(peer, global_rank):
+    # Device-id based P2P check: can_device_access_peer(peer_dev_id, curr_dev_id)
+    # .34 is TP2 with rank0->GPU#2 (device 2), rank1->GPU#3 (device 3).
+    curr_dev = torch.cuda.current_device()
+    peer_dev = curr_dev + (1 if rank == 0 else -1)  # adjacent GPUs by rank order
+    if not torch.cuda.can_device_access_peer(peer_dev, curr_dev):
         # fallback to NCCL if P2P not usable at this boundary
         from sglang.srt.distributed import tensor_model_parallel_all_reduce as _n
         return _n(x)
