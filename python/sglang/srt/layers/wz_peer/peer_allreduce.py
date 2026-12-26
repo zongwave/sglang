@@ -42,10 +42,15 @@ def peer_allreduce_2rank(x: torch.Tensor, group) -> torch.Tensor:
         # fallback to NCCL if P2P not usable at this boundary
         from sglang.srt.distributed import tensor_model_parallel_all_reduce as _n
         return _n(x)
-    # exchange full tensor to peer; each rank now has peer's contribution,
-    # local add gives the all-reduce result on both ranks.
+    # Exchange full tensor to peer via torch.distributed send/recv (the API
+    # that sglang's P2P transport uses on ProcessGroup, see parallel_state.py).
+    # rank0 sends to peer while rank1 receives, then rank1 sends back. This is
+    # a 2-step synchronous exchange giving each rank peer's contribution.
+    import torch.distributed as dist
+    peer_global = dist.get_global_rank(group, peer)
+    torch.distributed.send(local, peer_global, group)
     recv = torch.empty_like(x)
-    group.send_recv(x, recv, src=peer, dst=peer)  # symmetric exchange
+    torch.distributed.recv(recv, peer_global, group)
     torch.cuda.synchronize()
     result = local + recv
     return result
