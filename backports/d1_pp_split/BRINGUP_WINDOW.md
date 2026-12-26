@@ -21,10 +21,18 @@ python3 bench34_remote_fast.py  # 3 轮, 读 gen-throughput 行 → 更新基线
 |---|------|----------|------|------|-----------|
 | E1 | num_continuous_decode_steps=2 | `--num-continuous-decode-steps 2` | host 端/scheduler 开销隐藏, 22-25→~26-30 | 中(scheduler 语义) | tps 提升≥8% 且 decode 无错误 |
 | E2 | chunked_prefill 8192→4096 | `--chunked-prefill-size 4096` | 冷 prefill TTFT 87s→~30-50s | 低-中 | 长 ctx 并发 prefill 优先 |
-| E3 | D1: pp_size=2 首探 | `--tp 1 --pp 2` + D1 最小补丁 | 87→~1 交接/步, 理论 60-120 | 高(未实现) | 能 boot + golden 一致才推进 |
+| E3 | D1: pp_size=2 首探 | `--tp 1 --pp 2 --language-model-only True` + D1 pre-mix 补丁 | 87→~1 交接/步, 理论 60-120 | 高(预-mix 交接全新, 需 golden) | 能 boot + golden 一致才推进 |
 | E4 | decode graph eager 对照 | `--cuda-graph-max-bs-decode 0` | 量化图 replay 开销 | 低 | 记录, 不期望更快 |
 
 ## 3. D1 最小补丁规格（E3 前置, 勿盲改现役）
+
+**已落地(env 门控, 默认 off): `deepseek_v4.py` pre-mix PP 交接补丁**（`SGLANG_WZ_D1_PP2=1`）
+- :3988 assert 条件化(pp>1 需 env); rank0 尾段 PPProxyTensors 增带 `last_pre`;
+  rank1 起头用 `last_pre` seed `HcState.pre`（延续 pre 链）. 默认 pp1=零行为变化.
+- **vision+PP guard(:4712) 绕过 = 纯配置 `--language-model-only True`**（.34 模型
+  vision_n_layers=32 已复算; 文本-only 场景安全, 顺带释放 ViT 显存）— 免第二处改码.
+- 下一步 .34 窗口: 造 SGLANG_WZ_D1_PP2=1 + `--tp 1 --pp 2 --language-model-only True`
+  boot, 先 golden logprob 对拍(TP2 基线) 再谈性能.
 - 位置1 `python/sglang/srt/models/deepseek_v4.py:3988`：`assert pp_group.world_size==1` 需条件化。
   `.34 模型 = DeepseekV41Config, hc_pre_from_prev_sublayer=True 硬编码(srt/configs/deepseek_v41.py:47)`
   ⇒ pre-mix 路径必然触发；pp_size=2 时首段(rank0)此函数产出的 `HcState/residual/tail` 状态需经

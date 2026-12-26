@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import os
 import logging
 import time
 from array import array
@@ -25,6 +26,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import sglang.srt.models.deepseek_v2 as deepseek_v2
+
+# D1: experimental pre-mix hand-off across PP (pp_size>1). Env-gated
+# SGLANG_WZ_D1_PP2=1 enables pp_size=2 pre-mix HcState.pre handoff. Default off
+# == production TP2 path byte-for-byte unchanged; first on-target gate = golden
+# logprob vs TP2 baseline (BRINGUP_WINDOW.md E3).
+_WZ_D1_PP2 = os.environ.get("SGLANG_WZ_D1_PP2", "0") == "1"
+
 from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
     fused_q_norm_rope,
@@ -3984,8 +3992,13 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
-        assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
+        if self.pp_group.world_size > 1:
+            assert _WZ_D1_PP2, (
+                "pre-mix hand-off across PP is not wired default; "
+                "set SGLANG_WZ_D1_PP2=1 (experimental D1, golden gate first)"
+            )
         hash_ids = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
@@ -4057,6 +4070,15 @@ class DeepseekV4Model(nn.Module):
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
         state = mhc.HcState(hidden_states)
+        if (
+            pp_proxy_tensors is not None
+            and "last_pre" in pp_proxy_tensors.tensors
+            and pp_proxy_tensors["last_pre"] is not None
+        ):
+            _pre = pp_proxy_tensors["last_pre"]
+            if _pre.ndim == 2:
+                _pre = _pre.view(hidden_states.shape)
+            state = mhc.HcState(state.streams, _pre, state.input, state.stats)
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4513,6 +4535,7 @@ class DeepseekV4Model(nn.Module):
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
+                pp_proxy_tensors,
             )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
@@ -4582,8 +4605,12 @@ class DeepseekV4Model(nn.Module):
                 )
 
         if not self.pp_group.is_last_rank:
-            # Flatten 3D mHC tensor for PP IPC.
-            return PPProxyTensors({"hidden_states": hidden_states.flatten(1)})
+            # Flatten 3D mHC tensor for PP IPC. D1 pre-mix: also carry the
+            # pre-chain tensor so the next pp rank continues HcState.pre.
+            _pp_tensors = {"hidden_states": hidden_states.flatten(1)}
+            if self.hc_pre_from_prev_sublayer and last_pre is not None:
+                _pp_tensors["last_pre"] = last_pre.flatten(1)
+            return PPProxyTensors(_pp_tensors)
 
         pre_hc_head = hidden_states.flatten(1)
 
