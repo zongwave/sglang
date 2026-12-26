@@ -3889,9 +3889,12 @@ class DeepseekV4Model(nn.Module):
                 last_source if self.tail_writes_source_kv else last_source + 1
             )
             if self.tail_writes_source_kv:
-                assert self.layers[last_source].engram is None, (
-                    "the last kv_source layer must not carry an Engram"
-                )
+                # D1/PP: the source layer may live on another rank (PPMissingLayer),
+                # so the engram-placement check only applies to owned layers.
+                if not isinstance(self.layers[last_source], PPMissingLayer):
+                    assert self.layers[last_source].engram is None, (
+                        "the last kv_source layer must not carry an Engram"
+                    )
                 # The tail layers read the top-k and candidates the source layer
                 # publishes inside the tail; no earlier layer carries them over.
                 assert (
