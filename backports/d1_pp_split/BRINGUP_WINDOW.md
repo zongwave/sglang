@@ -19,8 +19,9 @@ python3 bench34_remote_fast.py  # 3 轮, 读 gen-throughput 行 → 更新基线
 ## 2. 实验序列（每项 = 改启动项 → 重启 → 3 轮 bench → 回滚，全程 log 留档）
 | # | 实验 | 启动改动 | 预期 | 风险 | 裁决 gate |
 |---|------|----------|------|------|-----------|
-| E1 | num_continuous_decode_steps=2 | `--num-continuous-decode-steps 2` | host 端/scheduler 开销隐藏, 22-25→~26-30 | 中(scheduler 语义) | tps 提升≥8% 且 decode 无错误 |
+| E1 | ~~num_continuous_decode_steps=2~~ **已死路** | 声明但 v0.5.23 运行逻辑零消费(已核 .34 实装+fork) | 无 | 无 | 移除, 不花窗口 |
 | E2 | chunked_prefill 8192→4096 | `--chunked-prefill-size 4096` | 冷 prefill TTFT 87s→~30-50s | 低-中 | 长 ctx 并发 prefill 优先 |
+| E2b | prefill-decode 交错 | `--prefill-decode-interval N`(已实装 scheduler.py:1353) | 并发下 TTFT/prefill 饥饿缓解 | 低 | 并发压测(非单流 decode 墙) |
 | E3 | D1: pp_size=2 首探 | `--tp 1 --pp 2 --language-model-only True` + D1 pre-mix 补丁 | 87→~1 交接/步, 理论 60-120 | 高(预-mix 交接全新, 需 golden) | 能 boot + golden 一致才推进 |
 | E4 | decode graph eager 对照 | `--cuda-graph-max-bs-decode 0` | 量化图 replay 开销 | 低 | 记录, 不期望更快 |
 
@@ -47,6 +48,14 @@ python3 bench34_remote_fast.py  # 3 轮, 读 gen-throughput 行 → 更新基线
 ## 4. 回滚
 - 任何实验失败/超时/OOM：`cp run_server_34_orig.bak run_server_34.sh && bash run_server_34.sh` 回现役基线
 - 禁止 kill -9 裸 pid（用 comm 匹配）；杀后等 GPU 残留 reap 20-45s
+
+## 4. golden gate 工具（E0/E3 数值一致门槛, 已备）
+- `backports/acc_probe/snap_serials.py --base http://10.9.11.34:8086 --tag <cfg>` : 同一组固定 prompt
+  (短/中/代码/数学, temp=0, max_tokens=32) 采集生成+每位置 top-k logprob → snap_<tag>.json
+- `backports/acc_probe/cmp_serials.py snap_a snap_b` : 逐 token 一致率 + top-k Jaccard + max logprob 差,
+  VERDICT PASS/FAIL(exit code)。已在假数据验证 PASS/FAIL 两路。
+- 流程: E0 打 TP2 基线快照 → E3 boot pp2 → 打 pp2 快照 → cmp 需 PASS(100% token 一致) 才谈性能;
+  FAIL 即回滚 TP2, 检查 pre-mix 交接(seed/return 逻辑或 shape 不匹配硬报错).
 
 ## 5. 落账
 - 每项实验：commit fork（如改码）+ Redmine #344 journal（改动/命令/log 路径/3 轮数字/裁决）
