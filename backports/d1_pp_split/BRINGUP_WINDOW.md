@@ -28,6 +28,10 @@ python3 bench34_remote_fast.py  # 3 轮, 读 gen-throughput 行 → 更新基线
 ## 3. D1 最小补丁规格（E3 前置, 勿盲改现役）
 
 **已落地(env 门控, 默认 off): `deepseek_v4.py` pre-mix PP 交接补丁**（`SGLANG_WZ_D1_PP2=1`）
+- **部署路径(已核): ** .34 live env = `/home/ft/miniconda3/envs/kt-fn`(ps 实证),
+  两处 site-packages deepseek_v4.py md5 均 = 66ae2021 = 补丁前版(与 fork C1 同步一致)
+  → `deploy_d1_patch.sh apply`(备份+双副本 scp+验证) 单文件 drop-in; revert 一键回滚
+  - 前置确认: fork 补丁后 md5=689a57cb; D1 补丁仅动 deepseek_v4.py(单文件)
 - :3988 assert 条件化(pp>1 需 env); rank0 尾段 PPProxyTensors 增带 `last_pre`;
   rank1 起头用 `last_pre` seed `HcState.pre`（延续 pre 链）. 默认 pp1=零行为变化.
 - **vision+PP guard(:4712) 绕过 = 纯配置 `--language-model-only True`**（.34 模型
