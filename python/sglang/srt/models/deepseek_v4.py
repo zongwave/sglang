@@ -4079,8 +4079,12 @@ class DeepseekV4Model(nn.Module):
             and pp_proxy_tensors["last_pre"] is not None
         ):
             _pre = pp_proxy_tensors["last_pre"]
-            if _pre.ndim == 2:
-                _pre = _pre.view(hidden_states.shape)
+            # D1: HcState.pre is the per-token mHC preconditioner [num_tokens,
+            # hc_mult] (mhc_combine: y[m,h]=sum_k pre[m,k] x[m,k*H+h]), NOT the
+            # 3D stream tensor. rank0 sent it via last_pre.flatten(1); seed it
+            # directly -- never view to hidden_states.shape ([1,4,5120] != 4).
+            if _pre.ndim == 3:
+                _pre = _pre.flatten(1)
             state = mhc.HcState(state.streams, _pre, state.input, state.stats)
         if _is_cuda:
             residual_batch.start(forward_batch)
