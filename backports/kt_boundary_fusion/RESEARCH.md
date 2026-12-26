@@ -83,3 +83,20 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 
 40+ 现实路径（非配置）：(a) sm90 fused-post kernel（wuyi）；(b) .34 安静窗 nsys 归因/rank 重均衡；
 (c) 硬件 NVLink/IB。当前资源下无可执行配置杠杆，目标保持 active。
+
+## 候选B 再收敛（2026-12-26 14:4x UTC）— 不是 Blackwell-only！H100 可达，补丁已备
+- 复核 kernel 层架构门（此前"Blackwell-only"结论过悲观，修正）：
+  - `mhc_post_split_h` = **Triton kernel**（arch 可移植，非 Blackwell）
+  - `all_reduce_mhc_post_combine_norm` = **cluster SM90+**（`require_cluster_launch_arch` = `cuda_arch.major>=9`，H100/sm90 满足）
+  - mHC 层已内建 `hopper_fused`/`hopper_fused_stats`（is_sm90 分支）——H100 上 fused stats/pre 已在跑
+  - 真正的排他只剩 `can_fuse_post` 的 `is_blackwell` + `post()` 里 `mhc_post_split_h` 分派的 `is_blackwell` → **像保守上限，非硬 kernel 限制**
+- **已备补丁（env-gated 默认 off，生产零影响）**：`deepseek_v4_mhc.py`
+  `can_fuse_post` + `post()` 的 mhc_post_split_h 分派从 `is_blackwell` 放宽到 `(is_blackwell or (is_sm90 and SGLANG_WZ_HOPPER_FUSED_POST=1))`。
+  fork md5 0fa25757→05bbfbed（+12/-2）。未验证（需 H100）。
+- **.34 窗口测试协议（golden gate 优先）**：
+  1. E0 基线 snap（已有 snap_tp2_baseline 为 .31 参考；.34 需重打）+ decode 探针数 collective（87 复现）
+  2. 部署本补丁到 .34 site-packages（deploy 范式，备份）+ `SGLANG_WZ_HOPPER_FUSED_POST=1` 重启
+  3. 判据：boot + golden logprob PASS（cmp_serials）+ decode collective 数 87→~47 + decode 提升
+  4. 风险：kt MoE runner 的 `MoEOutput` 非 `FlashInferTrtllmDeferredFinalizeOutput` ⇒ 融合路径可能不 engage
+     （count 不降/输出错即回滚，回滚 = 去 env + 还原备份）
+- 关键未知（窗口实测定）：kt 的 MoE 输出是否能进 `run_moe_post` 的 deferred-collective 分支。

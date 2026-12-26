@@ -22,6 +22,8 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
+import os
+
 from functools import partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
@@ -551,7 +553,7 @@ def post(
         return get_mhc_ops().mhc_post(x, residual, post_mix, comb)
 
     if (
-        get_platform().is_blackwell
+        (get_platform().is_blackwell or (get_platform().is_sm90 and _WZ_HOPPER_FUSED_POST))
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120
@@ -613,6 +615,14 @@ def post(
 # ---------------------------------------------------------------------------
 
 
+# D1/B: sm90 fused-post bring-up experiment. The mHC fused-post kernels
+# (mhc_post_split_h = Triton, all_reduce_mhc_post_combine_norm = cluster SM90+)
+# are arch-portable; the is_blackwell caps look conservative, not hard limits.
+# Env-gated OFF by default (production = no change). .34-window test: golden +
+# decode collective count. Do NOT enable without the golden gate.
+_WZ_HOPPER_FUSED_POST = os.environ.get("SGLANG_WZ_HOPPER_FUSED_POST", "0") == "1"
+
+
 def can_fuse_post(cfg: HcConfig) -> bool:
     """Whether a fused post is expressible at all for this model, device and
     parallel layout.
@@ -621,7 +631,7 @@ def can_fuse_post(cfg: HcConfig) -> bool:
     batch-invariant mode should do about it, are the caller's policy.
     """
     return (
-        get_platform().is_blackwell
+        (get_platform().is_blackwell or (get_platform().is_sm90 and _WZ_HOPPER_FUSED_POST))
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120
