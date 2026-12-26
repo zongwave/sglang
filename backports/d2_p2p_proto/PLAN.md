@@ -38,3 +38,13 @@
 2. fork 副本实现 peer reduce 原语 + 对拍脚本
 3. 上 .34 H100 最小验证(eager) → graph → soak → 端到端
 4. 对比结果落 #344 + zongwave fork commit
+
+## 维护窗起测要点（实测可执行性）
+1. .34 现役 decode 走 CUDA graph (bs<=2, --cuda-graph-max-bs-decode 2)。
+   P2P 原型仅在 eager 路径启用（graph capture 内 assert 崩）。
+   ⇒ 首轮起测用 `--cuda-graph-max-bs-decode 0`（禁 decode 图, 全 eager）验证 P2P 数值;
+      graph 内行为作为#2 review 的独立风险项单测。
+2. 启动 env: `SGLANG_WZ_P2P_REDUCE=1`（+ 保留既有 NCCL 加固 env）。
+3. 验证矩阵顺序: (a) eager 单请求数值 vs NCCL(maxdiff<1e-5) (b) eager decode TPS vs 基线
+   (c) 若 graph 稳再试 graph (d) soak 1h+ (e) 端到端。
+4. 对照: 同硬件同 workload 的 NCCL-SHM 基线（现役 run_server_34.sh）。
