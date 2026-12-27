@@ -176,3 +176,16 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   路径 = custom-AR 内核/算法优化（1-stage vs 2-stage；sgl-kernel 或 JIT 重编译）。测试：`SGLANG_CUSTOM_ALLREDUCE_ALGO=2stage`
   （config-only boot）或 standalone 微基准对比。
 - 备选：若 2-stage 也慢，改 sgl-kernel `cross_device_reduce_1stage` 的 peer 读策略（更宽向量、更高 in-flight）。
+
+## 2stage 负结果 + 新假设：decode 走 registered 慢路径（2026-12-27 03:4x UTC）
+- 服务器 SGLANG_CUSTOM_ALLREDUCE_ALGO=2stage（boot_2stage_20261227_032529_34.log，golden 未跑）：
+  快侧 19µs / 慢侧 **511µs**（trace_r?_4096*.json）= 2stage 更差；吞吐 47.9/41.5ms ITL(21-24tps) → 已回滚。
+- → 服务器在-图 reduce 慢侧与算法无关（1stage~270µs / 2stage~511µs），是"registered 路径/图上下文"特有。
+- ★ 新假设（代码锚点，custom_all_reduce.py）：decode capture 用 `_all_reduce_impl(registered=not tms_cudagraph)`。
+  `registered=True` = `ops.all_reduce(fa,inp,out,0,0)`（走 buffers_ 查表 = 服务器慢路径~270µs on GPU3）；
+  `registered=False` = `ops.all_reduce(...,buffer_ptrs[rank],max_size)`（unreg + 共享 scratch = standalone eager 实测 **78µs 对称**）。
+  toggle = env `SGLANG_MEMORY_SAVER_CUDA_GRAPH`（→ self.tms_cudagraph=True → registered=False）。
+- ★ 待 A/B：carfix + `SGLANG_MEMORY_SAVER_CUDA_GRAPH=1` → decode allreduce 走 unreg 快路径。期望 GPU3 reduce
+  270µs→~78µs（15.8→~4.6ms/step）→ step ~14ms → 外部 ~19-20ms → **50+**。风险：图中 unreg 需 register_graph_buffers，
+  golden gate 守护；若崩/错即回滚。
+- 若 env 有副作用：单行 patch custom_all_reduce.py 强制 decode registered=False（site-packages 单文件，保留备份）。
