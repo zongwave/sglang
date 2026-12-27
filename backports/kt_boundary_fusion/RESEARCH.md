@@ -320,3 +320,15 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - 软件空间终极判级：config（kge/tp9/mem/threadpool/deferred）+ 路由（kge85）+ scheduler（loop 0.3-0.5ms）全穷尽均 ≤噪音；
   均衡切分重建(~15%)不达 50+。50+/60+ 单流本机不可达 → 需架构/硬件面。
 - 生产态回滚：mask 还原 kge64 原版 + KGE=64 基线重启（boot_prodclean_20261227_105747_34.log）；kge85 mask 存 /home/ft/kt34/kt_mask_k85.pt 备用（部署须 KGE=85）。
+
+---
+
+## [2026-12-27 11:4x UTC] DSPARK 推测解码实测 = 硬阻塞（128v384 已实证）—— 50+/60+ 最后路径闭合
+- 动机：kge85 证 CPU-expert 计算非墙驱动 → 固定 per-layer host-node 墙按"步"摊销 → DSPARK 一步多 token 可近翻倍 tps。
+- 启动（boot_dspark_20261227_111742_34.log）：`--speculative-algorithm DSPARK --speculative-num-draft-tokens 6` 通过 arg 校验＋自推测探测
+  （draft 权重捆绑 target checkpoint），模型构建崩：`RuntimeError tensor a(128) vs b(384) @ kt_kernel/experts_base.py:444 mask.copy_`。
+- 根因：DSPARK 下 dspark_target_layer_ids=[37,38,39] 以 128 专家 dspark MoE 重建（deepseek_v4_dspark.py:595/785→deepseek_v2.py:753 FusedMoE），
+  kt mask 全局 384 专家 → 不匹配。即"DSpark kt draft MoE 128v384 维度不兼容"（终局收敛表）实证成立。
+- 修复= ktransformers LLAMAFILE 引擎支持变专家数层(128/384) + sglang 按层 mask/权重装配 + golden（wuyi 域多轮工程）；gamma=5 接受率未验。
+- 判级：50+/60+ 单流单并发当前 .34 不可达（软件/config 空间终极穷尽 + DSPARK 硬阻塞）。需外部变化（更多 GPU/NVLink/更高CPU带宽）或引擎级 dspark 支持。
+- 生产态：.34 恢复清洁 kge64 基线（boot_prodclean_20261227_113600_34.log）；DSPARK 试验脚本 run_dspark.sh/restart_dspark.sh 留档。
