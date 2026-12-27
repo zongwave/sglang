@@ -211,3 +211,14 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   的相位耦合**（GPU3 每 reduce 到点后自旋等 GPU2 对侧；GPU2 侧总是在 13-38µs，GPU3 侧 19µs-median 但
   40% 落在 300µs-15ms）。要 50+/60+ 需 kernel/sync 层：摊开屏障、rank 重均衡、或给 kt_kernel 的 LLAMAFILE
   实现补上 deferred（C++ 工程，均 wuyi/ktransformers 域，多 boot golden 周期）。
+
+## ★ 停滞根因钉死：GPU3 侧内核 peer 读慢（非 CPU/屏障等数据）（2026-12-27 05:2x UTC）
+- 双向 trace 对齐（stall_align.py，def2b trace_r?_2934*.json）：
+  GPU3 的 924 个 >300µs reduce（avg 997µs）配对 GPU2 reduce 只花 **avg 14µs / med 13µs**，且 GPU2 前置 kernel 间隙 avg **1µs**（无 CPU/空等）。
+  → **GPU3 的停滞不是等 GPU2 数据/CPU（GPU2 早已 13µs 完成、数据就绪、无间隙），是 GPU3 侧内核自身执行慢**。
+- 内核级定位（fork custom_all_reduce.cuh cross_device_reduce_1stage）：两 rank 同码、并行读各 dp.ptrs[0..1]，
+  pre+post multi_gpu_barrier。GPU2 读 GPU3 buffer 快(14µs)，GPU3 读 GPU2 buffer 慢(~1ms) → IPC 打开的对端指针
+  映射在 GPU3→GPU2 方向是慢路径（~1µs/访问×~1000 次），与 D2D(60µs)、standalone(78µs)、GPU2 侧(14µs) 矛盾。
+- **判别实验（在途）**：carfix + CUDA_VISIBLE_DEVICES="3,2"（rank0=GPU3,rank1=GPU2）swap 角色：
+  停滞跟着 rank1→算法角色问题（fork kernel 可修）；跟着 GPU3→物理 IPC 映射问题（需重开 peer / 缓冲布局）。
+  产物：run_server_34_carfix_swap.sh（boot_swap_* 待跑）。
