@@ -114,3 +114,35 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   存档 gate 只是让 fused post *计算*（mhc_post_split_h）生效，不改 comm。
 - **结论：B 路线在本 kt 栈达不到 40+；已 revert（.34 回 0fa25757 + 去 env，重启基线 boot_base_20261227_003026_34.log）。**
 - 若继续该方向：需让 kt MoE 输出接入 deferred-finalize 融合 collective（runner/kernel 集成，wuyi 域）。
+
+## 决定性根因：custom-AR 在本栈全体被禁 = expandable_segments VMM + cudaIpcGetMemHandle（2026-12-27 00:5x UTC）
+- **现象**：`--disable-custom-all-reduce` 是 .31/.34 kt 栈默认（RUN/run31/run34 脚本都带）；曾两次启用 custom-AR
+  （boot_car_20261225_153006.log）在 decode CUDA graph 捕获期崩：`get_graph_buffer_ipc_meta` → `cudaIpcGetMemHandle`
+  `RuntimeError: invalid argument`，`custom_all_reduce.cuh:614`。
+- **根因（已 100% 实证）**：run_server_34.sh 设 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（torch 2.14.1+cu130）。
+  expandable_segments 使 torch 所有张量走 **CUDA VMM（cuMemCreate/cuMemMap）**；torch 自己的 IPC（`_share_cuda_()`/
+  `cuMemExportToShareableHandle`）能导出，但 custom-AR C++ 用的是 **CUDA runtime API `cudaIpcGetMemHandle`**，
+  **对 VMM 内存返回 cudaErrorInvalidValue("invalid argument")**。
+- **决定性 probe**（.34 H100, PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, /tmp/ipc_final.py）：
+  `torch._share_cuda_()` = OK；`cudaIpcGetMemHandle(64MB VMM ptr)` = `err=1 invalid argument`。
+  对照（无 expandable_segments，2MB~1GB）＝全部 IPC OK。
+- **杠杆含义反转**：HEADOFF 之前把 custom-AR 判为"崩/不可用"（两复现）——实际是 VMM+expandable 配置所致，非主机能力缺失。
+  P2P 基础（cudaDeviceCanAccessPeer=True、裸 D2D 5KB≈52µs）仍在 → 修掉配置后 custom-AR 有 ~3-5× allreduce 提速潜力
+  （~350µs host-SHM → ~50-100µs PCIe P2P × 87/step ≈ 20-30ms/step 可省 → 理论远超 40+）。
+- **验证实验**：run_server_34_carfix.sh = 去 `expandable_segments`(env 留空) + 去 `--disable-custom-all-reduce`（其余不动）。
+  boot_carfix_20261227_005225_34.log。gate：boot 过解码图捕获（不再 cuh:614 崩）+ golden PASS + collective 计数大降
+  （NCCL AllReduce 87/step → 接近 0）+ decode 吞吐 vs 基线 31-32ms ITL。
+- 回滚：原始 run_server_34.sh（.wzbak_prod_* 已备份）。
+
+## custom-AR 真机定论（2026-12-27 01:1x UTC，.34 实测）—— 修好了配置，但地板转移到 GPU3 方向性
+- **carfix 启停成功**：去 expandable_segments（非 VMM）+ 去 --disable-custom-all-reduce → 开机事件
+  `Registering 166 cuda graph addresses`（此前 cuh:614 崩点）+ golden PASS（4/4, tokrate=1.0, max_lp=0）+ 
+  boot_carfix_20261227_005225_34.log。custom-AR 接入 NCCL 死因 = expandable_segments/VMM + cudaIpcGetMemHandle（见上）。
+- **但 decode 仍是 ~31-32ms ITL（≈31 tps），未提速**。两 rank 探针 trace_r?_3148*.json：
+  - cross_device_reduce_1stage 1660 次：GPU2(TP0) avg **38µs** ×83/step ≈ 3.2ms/step；
+    GPU3(TP1) avg **270µs** ×83/step ≈ **22.4ms/step** → GPU3 100% 饱和 = 现在的墙（NCCL 时也是 GPU3 99%）。
+  - 自定义-AR 的 1-stage 在 aarch64/PCIe 上仍受 P2P **方向不对称**地板（早前 microbench：r0≈2.4ms vs r1≈0.5ms）——
+    一个方向 ~250µs 封死最小 reduce 每步开销；单改算法（2stage）预计无解（两头各读一次慢方向）。
+  - TP0 worker 同时 ~1900% CPU（≈19 核，320/384 专家在 CPU，TP0 独占 CPU 专家 wrapper）。
+  - 结论：单流 decode 墙 = GPU3 reduce 方向地板(~22ms/step) + TP0 CPU 专家，二者叠加 ≈32ms/step。
+    **40+ 的下刀 = 合并 collective 数（87→≤60，每层 2→1）+ CPU 专家异步（--kt-max-deferred-experts-per-token）。**
