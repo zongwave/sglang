@@ -295,3 +295,16 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - **真实文本 vs 随机 token**（bench_realtxt.py, boot_restore6_20261227_082721_34.log）：txt≈38.6-39.6ms vs rand≈36.1-36.9ms，
   差异 <5% → 路由专家数不是吞吐主变量；固定 per-layer host 成本/CPU 调度主导。
 - 现场：event_loop_overlap scheduler（enable_overlap=True），已加 site-packages 逐步计时（step_timing.log, file-gated）。
+
+---
+
+## [2026-12-27 10:3x UTC] scheduler 非瓶颈定论 + 生产态回滚（收官）
+- site-packages scheduler.py event_loop_overlap 逐阶段计时（重启插桩实测, step_timing.log）：
+  get_next_batch=0.1ms / run_batch=0.0ms(异步) / process_batch_result=0.2-0.4ms / sample=0ms ⇒ **loop 体 0.3-0.5ms，
+  非 CPU 调度瓶颈**；ITL ~40ms = GPU decode step 墙（40 层 × [D2H→submit→GPU→sync(等 forward_one)→H2D→merge] 逐层 host-node 串联，
+  forward_one 0.30-0.47ms/层 未被 GPU 隐藏）。env 被 sglang spawn 过滤（SGLANG_WZ_STEP_TIMING/KT_MOE* 到不了 scheduler），
+  故逐层/逐步计时用 **file-sentinel**（/home/ft/kt34/*_enable）模式。
+- 插桩已全部回滚：scheduler.py ← .bak_20261227_084713；kt_ep_wrapper.py md5=bbb7f963（原版）。生产 = boot_prodclean_20261227_102232_34.log（200, ~22-26tps 新起）。
+- 结论终稿：.34 kt-sglang 单流 decode ~26-28tps 为 CPU-MoE DDR 带宽墙（forward_one 0.30-0.47ms/层, mask kge64 覆 83%, 真实文本≈随机）；
+  50+ 本机不可达（模型 284GB/2×80GB 装不下 MoE）。增量路径：(a) regenerated mask kge~85(+5-10%)、(b) 均衡切分重建(~15%, wuyi 域, goldn gate)、
+  (c) 硬件、(d) 聚合吞吐口径（conc2 ~36-40 agg）。
