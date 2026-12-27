@@ -308,3 +308,15 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - 结论终稿：.34 kt-sglang 单流 decode ~26-28tps 为 CPU-MoE DDR 带宽墙（forward_one 0.30-0.47ms/层, mask kge64 覆 83%, 真实文本≈随机）；
   50+ 本机不可达（模型 284GB/2×80GB 装不下 MoE）。增量路径：(a) regenerated mask kge~85(+5-10%)、(b) 均衡切分重建(~15%, wuyi 域, goldn gate)、
   (c) 硬件、(d) 聚合吞吐口径（conc2 ~36-40 agg）。
+
+---
+
+## [2026-12-27 11:0x UTC] kge85 mask A/B 收官——CPU-expert 计算/路由非墙驱动；墙=固定 host-node（软件空间终极判级）
+- kge=85 频次 mask（覆盖率 83.3→88.5%, P(≥1 CPU/tok)≈0.77→0.52 → ~48% 层 0 CPU 专家）+ CLI kge85 同步：
+  boot_kge85_20261227_104055_34.log, mask kge/layer=85, GPU 69.8GB/11.3GB free, 输出正确 PASS。
+- 结果 vs kge64 基线（boot_prodclean_102232）：rand 34.7/36.5 vs 36.1/36.9ms（+0~4% 噪音）；txt 41.2 vs 38.6ms（no gain）。
+- **定论**：即便 ~48% 层 0 CPU 专家（fast memset），吞吐不升 ⇒ **forward 计算(0.30-0.47ms/层)与专家路由数皆非墙驱动**；
+  墙 = 固定 per-layer graph/host-node 串行开销（submit+sync host node ×2/层 + D2H×4 + H2D + merge + 层间序列化 ≈0.85-1.0ms/层）。
+- 软件空间终极判级：config（kge/tp9/mem/threadpool/deferred）+ 路由（kge85）+ scheduler（loop 0.3-0.5ms）全穷尽均 ≤噪音；
+  均衡切分重建(~15%)不达 50+。50+/60+ 单流本机不可达 → 需架构/硬件面。
+- 生产态回滚：mask 还原 kge64 原版 + KGE=64 基线重启（boot_prodclean_20261227_105747_34.log）；kge85 mask 存 /home/ft/kt34/kt_mask_k85.pt 备用（部署须 KGE=85）。
