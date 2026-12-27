@@ -235,3 +235,29 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - 修法（sgl-kernel 域）：① init 时显式 cudaDeviceEnablePeerAccess 双向（LazyEnablePeerAccess 可能单向往回退）；
   ② 或 IPC 打开方式/顺序调整让 rank1 对端映射进快 P2P；③ 或内核把 rank1 的 peer 读改为 rank0 自读+推送。
   改后预期 GPU3 侧 reduce 270µs→14µs（15.8→~0.8ms/step）→ step~12-14ms → 外部 ITL~19-21ms → **60+**。
+
+---
+
+## [2026-12-27 06:4x UTC] 根因校正：单流墙 = TP0 独占 CPU-expert 宿主带宽，非 IPC/peer-read
+
+### 推翻之前结论的理由（trace 逐事件对齐）
+- carfix（rank0=GPU2/TP0, rank1=GPU3/TP1）与 swap2（rank0=GPU3, rank1=GPU2）里慢 reduce 永远在 rank1，且：
+  - end-skew ≈ -1us（两端几乎同时收）→ rank1 的 reduce 是**提前到达 + barrier 自旋**等 rank0 数据；
+  - slow 事件里 rank0 的 paired reduce gap=0（GPU2 无空闲）→ 不是 peer 读慢；
+  - 双 rank 非 reduce 真实 GPU 算力几乎相等（deep_gemm 64.4 vs 65.2ms，微基准 P2P 对称 ~60us）。
+- **rank0 为什么晚**：`kt_ep_wrapper.py::submit()` 首行 `if self.tp_rank != 0 or self.wrapper is None: return`
+  → CPU-expert（320/层 LLAMAFILE）只在 TP0 宿主跑。TP0 每层负担 ~88MB fp4 权重读 → 单流 decode
+  每层暴露 ~1ms 宿主时间（微基准 submit 0.51ms + sync 0.49ms），threadpool 8→32 不降（内存带宽墙）。
+- step ≈ 40 层 × ~0.25-0.3ms 暴露 CPU + ~11ms GPU 真算 ≈ 24ms step → 31ms 外部 ITL。
+
+### 新方向（优先级）
+1. **(a) CPU-expert 按专家 ID 拆到 TP0+TP1 两个进程**（各算一半，TP1 CPU 现空闲）：改
+   `kt_ep_wrapper.py` 让 tp_rank!=0 也建 LlamafileMoEWrapper（用子集 mask 只算自己的 CPU 专家），
+   预期每层 expose 减半 → step ~16-18ms → 50+ tps。代码域=sglang python（zongwave fork），
+   需跨 rank 的 CPU 专家划分 + 每 rank 独立 submit/sync + 权重按 rank 子集加载。
+2. (b) 更多专家上 GPU：GPU free ~11GB，每专家/层 17.7MB×40L ≈ 0.71GB → kge 64→~80 上限（+16）。
+   读取量 320→304 CPU 专家，收益 ~5%。（内存受限，非主刀）
+3. (c) NUMA/CPU 绑核核对：TP0 ~1600% CPU（宿主 128 核、8 NUMA、GPU 在 NUMA1）——确认 LLAMAFILE
+   worker 是否 pin 在 GPU 近端 NUMA；同一 **CPU 读写路径**是否还能提速（host 页表已 huge page 100%）。
+4. 之前 IPC/peer-read 方向（sgl-kernel custom_all_reduce.cuh 重打 wheel）**不再投资**：它只修 rank1
+   reduce 内核的 14→19us 计算，碰不到宿主带宽墙。
