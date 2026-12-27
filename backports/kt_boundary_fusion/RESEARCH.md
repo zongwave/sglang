@@ -165,3 +165,14 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   → 需把 reduce 降到 ~5ms（砍 ~2/3，即消除每层 MoE post reduce），这需要"本地完整 fused MoE/EP 语义"
   （当前 TP2 专家分置结构下无法配置达成）或对称快 P2P 的硬件（NVLink）。工程可行路径（wuyi 域，多 boot
   golden 周期）：fused-local-complete MoE 输出（本地 sum 完 + 边界一次 combine）——见 D1/B 之后的新一轮。
+
+## ★★ 重大反转：GPU3 的 270µs 是 custom-AR kernel 开销，非硬件地板（2026-12-27 02:4x UTC）
+- **D2D 双向实测**（.34 空闲窗口，/tmp/d2d_dir.py，2 proc）：
+  gpu2 proc: push(gpu2→gpu3)=62µs pull(gpu3→gpu2)=56µs；gpu3 proc: push=65µs pull=64µs → **四个方向全 ~60µs、完全对称**。
+- 而 trace 里 GPU2 cross_device_reduce_1stage avg 38µs、GPU3 avg 270µs；两 rank 同一内核、启动对齐（skew≈0us）。
+  → **270µs 是 GPU3 侧 custom-AR 1-stage 内核执行开销**（疑 peer 16B 读未流水/8192 次×~0.4µs，或信号可以优化），
+  不是 P2P 物理方向地板。之前"方向地板≈22ms 判死刑"结论作废。
+- **含义**：把 GPU3 reduce 270µs→~60µs，GPU3 每步 kernel 25.5→~10ms，step→~14ms，外部 ITL→~19-20ms → **50+ 可达**，
+  路径 = custom-AR 内核/算法优化（1-stage vs 2-stage；sgl-kernel 或 JIT 重编译）。测试：`SGLANG_CUSTOM_ALLREDUCE_ALGO=2stage`
+  （config-only boot）或 standalone 微基准对比。
+- 备选：若 2-stage 也慢，改 sgl-kernel `cross_device_reduce_1stage` 的 peer 读策略（更宽向量、更高 in-flight）。
