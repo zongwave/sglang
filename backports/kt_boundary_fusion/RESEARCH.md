@@ -261,3 +261,16 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
    worker 是否 pin 在 GPU 近端 NUMA；同一 **CPU 读写路径**是否还能提速（host 页表已 huge page 100%）。
 4. 之前 IPC/peer-read 方向（sgl-kernel custom_all_reduce.cuh 重打 wheel）**不再投资**：它只修 rank1
    reduce 内核的 14→19us 计算，碰不到宿主带宽墙。
+
+---
+
+## [2026-12-27 07:1x UTC] CPU-expert 每层固定开销分拆（deferred/拆rank/线程数全 A/B 完结）
+- kt_kernel 0.7.3 LLAMAFILE standalone（real mask, 5CPU+1GPU）：
+  - CUDA submit+sync ≈1.0-1.1ms/层；纯 CPU forward 0.25ms → **~0.75ms = D2H staging + host-callback + sync 固定开销**。
+  - KT_MOE_PHASE_TIMING：quant 10us + gateup 160-342 + down 84-160 + merge 19us（tp0 2块最重）。
+  - CPU slots 1→6 全 ~1.0ms（固定开销，非带宽/非计算）；bs 1→32 → 0.45ms/token（固定开销随批摊）。
+- A/B 全负向：跨 rank 拆（双进程各~1ms 并行不减）、deferred（1.09→2.59ms 负收益）、threadpool 8→9 / cpuinfer 96→192 无改善。
+- 结论：单流墙 = TP0 每层 CPU-expert 固定开销 × ~40 层；**IPC 补丁不再投资**；
+  修复方向=消减 staging/回调/sync 或跨层 pipeline（kt_ep_wrapper/kt_kernel 域）。
+- 产物：.34 /tmp/cpu_{expert_bench,slots_test,batch_test,breakdown,phase_run,tp9_test,defer_probe}.py
+  + benchmark_kt_ep.py（scp 自 fork）；trace carfix/swap2 json。
