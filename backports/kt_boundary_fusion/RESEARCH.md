@@ -146,3 +146,22 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   - TP0 worker 同时 ~1900% CPU（≈19 核，320/384 专家在 CPU，TP0 独占 CPU 专家 wrapper）。
   - 结论：单流 decode 墙 = GPU3 reduce 方向地板(~22ms/step) + TP0 CPU 专家，二者叠加 ≈32ms/step。
     **40+ 的下刀 = 合并 collective 数（87→≤60，每层 2→1）+ CPU 专家异步（--kt-max-deferred-experts-per-token）。**
+
+## ★ 权威墙分解 + 50+ 可行性定论（2026-12-27 02:2x UTC，.34 实测 trace 逐事件统计）
+- 用 carfix(custom-AR) boot 的 trace_r?_3148*.json 逐 step 统计真实 GPU kernel（cat==kernel 事件，严格归因）：
+  * **GPU3(TP1)：每步 kernel 总时 25.5ms（塞进 23.9ms wall，重度重叠饱和）**；
+    cross_device_reduce_1stage = **15.8ms/step（59 次 × ~270µs，占 GPU3 kernel 62%）** ← 唯一真墙。
+    其余 ~9.7ms：sm90_fp8_gemm 2.3 / fused_moe 1.5 / attn 0.8 / hc_mix 1.3 / nvjet 0.6 / 其他。
+  * GPU2(TP0)：每步 kernel 总时仅 **10.8ms**（reduce 只有 1.3ms，方向快 21µs/call）→ GPU2 半空闲。
+  * 综合：aarch64/PCIe 慢方向（GPU3←GPU2）~270µs 是**硬方向地板**；1stage/2stage/改 rank 序都无法让
+    GPU3 免付一次慢向（它必须收到 GPU2 的数据才能完成 sum）。83 减不过 59/step，59 主要是 **每层 MoE
+    post-experts reduce（40/layer）+ attn(仅 4 个 kv_source 层) + 约 15 个 indexer/engram/misc**。
+- **批量无法摊薄**（实测 bench34_conc.py）：conc1=26.5tps，**conc2 每流 18.2tps**（bs=2 step 不减调用数、
+  每流更慢）、conc4 同 ~18.5；长 8k ctx 单流 30.6tps。→ 单并发 tps 与 batch 无关。
+- **配置空间穷尽（本栈 kt）**：`post_experts_output_is_complete=True` 可跳 MoE post allreduce，但只在
+  a2a∈{flashinfer,pplx,megamoe} 时成立；flashinfer 被 attn_dp==tp 拒（候选A已证），pplx 与 kt 自研
+  CPU/GPU 专家分发不兼容（golden 必挂）。tms/instr 无其他开关。
+- **50+ 判定**：单并发 50+ 需单流 step ≤~14ms（现 ~24ms GPU3 wall + ~7ms host）。墙=GPU3 reduce 15.8ms
+  → 需把 reduce 降到 ~5ms（砍 ~2/3，即消除每层 MoE post reduce），这需要"本地完整 fused MoE/EP 语义"
+  （当前 TP2 专家分置结构下无法配置达成）或对称快 P2P 的硬件（NVLink）。工程可行路径（wuyi 域，多 boot
+  golden 周期）：fused-local-complete MoE 输出（本地 sum 完 + 边界一次 combine）——见 D1/B 之后的新一轮。
