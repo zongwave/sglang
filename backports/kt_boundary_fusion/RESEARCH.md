@@ -199,3 +199,15 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   由 rank 周边计算/调度相位差传播）**，不是 reduce 计算本身（基线可达 19µs）。registered/unreg/1stage/2stage
   都改变不了这个耦合链。→ 50+ 的真障碍= decode 图里两 rank 的 reduce 屏障相位耦合，属 sync/调度层，
   非配置/算法可解；需 wuyi/kernel 或 rank 均衡（把 GPU2 半空闲算力用起来）。
+
+## deferred-experts 实测 = 静默 no-op（2026-12-27 04:5x UTC）—— CPU 掩盖杠杆在本构建不可用
+- `--kt-max-deferred-experts-per-token 2`（carfix 基础上，boot_def2b_20261227_042839_34.log）：
+  golden 未跑即判（吞吐 26.7-28tps≈基线31低位、慢侧 reduce avg 408µs/max19ms 停滞依旧、
+  **TP0 CPU 仍 ~1600%（16核）**、boot 无 deferred 标记）→ 参数被 launch_server 接受但 **LLAMAFILE 的 C++
+  wrapper 静默忽略**（defer 逻辑在 kt_kernel C++ 的 ACL/NPU 路径，LLAMAFILE 方法未接）。
+- 注：--help 确实暴露该 flag（CLI 注册无误）；def2 首败是脚本 `\ flag` 中间续行 bash 解析问题，非参数问题（已修）。
+- **结论收敛**：2stage(unreg 更差)/unreg(30.6ms)/deferred(no-op) 三连负 → 慢侧 reduce 的 300µs-15ms 停滞
+  与 CPU 专家无关、与算法无关、与 registered/unreg 无关。剩余解释 = **decode 图里两 rank custom-AR 屏障
+  的相位耦合**（GPU3 每 reduce 到点后自旋等 GPU2 对侧；GPU2 侧总是在 13-38µs，GPU3 侧 19µs-median 但
+  40% 落在 300µs-15ms）。要 50+/60+ 需 kernel/sync 层：摊开屏障、rank 重均衡、或给 kt_kernel 的 LLAMAFILE
+  实现补上 deferred（C++ 工程，均 wuyi/ktransformers 域，多 boot golden 周期）。
