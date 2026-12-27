@@ -222,3 +222,16 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - **判别实验（在途）**：carfix + CUDA_VISIBLE_DEVICES="3,2"（rank0=GPU3,rank1=GPU2）swap 角色：
   停滞跟着 rank1→算法角色问题（fork kernel 可修）；跟着 GPU3→物理 IPC 映射问题（需重开 peer / 缓冲布局）。
   产物：run_server_34_carfix_swap.sh（boot_swap_* 待跑）。
+
+## ★★ 判别实锤：停滞是 custom-AR rank1 角色固有慢路径（非物理 GPU、可修）（2026-12-27 05:4x UTC）
+- GPU 角色对调 A/B（carfix + CUDA_VISIBLE_DEVICES=3,2，boot_swap2_20261227_051612_34.log）：
+  swap 后 rank0=GPU3 → reduce **14µs 快**；rank1=GPU2 → **561µs 慢**（trace_r?_5858*.json）。
+  对照 carfix（rank0=GPU2 快 38µs / rank1=GPU3 慢 270µs）。
+  → **停滞永远跟随 rank1，与物理 GPU 无关** = custom-AR 算法 rank1 角色的固有慢路径。
+  swap2 吞吐 18-21.5tps（rank1 更慢，无益，已回滚）。
+- 内核侧：cross_device_reduce_1stage 两 rank 同码（multi_gpu_barrier 对称 + packed_reduce 读各 rank buffer）；
+  rank1 读 rank0 的 IPC 对端 buffer 走慢路径（~1µs/16B×~1000 ≈ 560-1000µs），rank0 读 rank1 快(14µs)。
+  standalone（car_micro2，自建 IPC）双向对称 78µs → **服务器注册/图路径的 rank1 IPC 对端映射是慢的那一半**。
+- 修法（sgl-kernel 域）：① init 时显式 cudaDeviceEnablePeerAccess 双向（LazyEnablePeerAccess 可能单向往回退）；
+  ② 或 IPC 打开方式/顺序调整让 rank1 对端映射进快 P2P；③ 或内核把 rank1 的 peer 读改为 rank0 自读+推送。
+  改后预期 GPU3 侧 reduce 270µs→14µs（15.8→~0.8ms/step）→ step~12-14ms → 外部 ITL~19-21ms → **60+**。
