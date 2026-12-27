@@ -189,3 +189,13 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   270µs→~78µs（15.8→~4.6ms/step）→ step ~14ms → 外部 ~19-20ms → **50+**。风险：图中 unreg 需 register_graph_buffers，
   golden gate 守护；若崩/错即回滚。
 - 若 env 有副作用：单行 patch custom_all_reduce.py 强制 decode registered=False（site-packages 单文件，保留备份）。
+
+## SGLANG_MEMORY_SAVER_CUDA_GRAPH=1（unreg 路径）实测负向（2026-12-27 04:1x UTC）
+- boot_unreg_20261227_035316_34.log 起来（golden 未跑），decode 走 unreg（registered=False）路径
+  （fast 侧 14µs，慢侧 median 19µs —— **baseline reduce 变快了！**），但慢侧 **avg 542µs、每步 reduce 30.6ms**：
+  分布 1285 个<40µs + 196 个100-300 + 800 个300µs-1ms + 209 个>1ms(大异常间隔 2-18ms)。
+- 吞吐稳 36.1-36.3ms ITL ≈ 27.5 tps（比基线 31 还差）。→ unreg 未胜，保留 registered 基线结论。
+- **形态学结论**：快侧总是 ~14-38µs；慢侧的慢= **300µs-15ms 的同步耦合 stall（两 rank reduce 屏障互等，
+  由 rank 周边计算/调度相位差传播）**，不是 reduce 计算本身（基线可达 19µs）。registered/unreg/1stage/2stage
+  都改变不了这个耦合链。→ 50+ 的真障碍= decode 图里两 rank 的 reduce 屏障相位耦合，属 sync/调度层，
+  非配置/算法可解；需 wuyi/kernel 或 rank 均衡（把 GPU2 半空闲算力用起来）。
