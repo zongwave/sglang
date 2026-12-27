@@ -332,3 +332,25 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - 修复= ktransformers LLAMAFILE 引擎支持变专家数层(128/384) + sglang 按层 mask/权重装配 + golden（wuyi 域多轮工程）；gamma=5 接受率未验。
 - 判级：50+/60+ 单流单并发当前 .34 不可达（软件/config 空间终极穷尽 + DSPARK 硬阻塞）。需外部变化（更多 GPU/NVLink/更高CPU带宽）或引擎级 dspark 支持。
 - 生产态：.34 恢复清洁 kge64 基线（boot_prodclean_20261227_113600_34.log）；DSPARK 试验脚本 run_dspark.sh/restart_dspark.sh 留档。
+
+---
+
+## [2026-12-27 13:4x UTC] 聚合吞吐最大化收官：conc8 扩批 + kge96 OOM 闭合（.34 两卡 H100）
+- 承接前判（单流 26-28tps 不可达 50+），转向**聚合口径最大化**：固定 per-layer host-node 开销按并发批摊。
+- **conc 扩批**（--max-running-requests 8 + --cuda-graph-max-bs-decode 8，A 型配置）实测真聚合（bench_agg.py AGG_TRUE，tokens/wall）：
+  | 配置 | conc4 | conc8 | conc16 |
+  |---|---|---|---|
+  | kge64 + max2（原生产） | 41.6 | — | — |
+  | kge64 + max8+bs8 | 37.2 | 41.0 | 46.2 |
+  | kge85 + max8+bs8 | 41.2 | 45.4 | 46.2 |
+  | kge85 复查（13:2x） | 40.3 | 44.7 | 46.0 |
+  conc16 全部 → ~46 agg 双墙饱和（TP0 CPU ~99 核满 + GPU3 ~100%），产 /tmp/bench_agg.py 输出。
+- **kge96 A/B（OOM 闭合，不可追）**：kge96 mask（覆盖率 90.7%）+ KGE=96 + conc8 启动
+  （boot_conc8k96_20261227_132823_34.log），权重 48/48 加载+fp8 反量化完成 → 内存分配失败：
+  `ValueError: Loaded weights leave no GPU memory for the KV cache under --mem-fraction-static=0.85. Raise above 0.924`。
+  机理：0.85×80=68GB 静态预算被 kge96 专家上卡突破，KV cache 零头寸。kge 可上界=85（显存甜点），
+  kge85→kge96 的收益线被 68GB 截断。回退：cp kt_mask_k85.pt kt_mask.pt (md5 35455b24) + restart_conc8k85.sh
+  （boot_conc8k85_20261227_134152_34.log）。
+- **裁定**：聚合口径收敛于 **kge85 + conc8 ~44-46 agg tps**（conc16 ≈46 双墙锁死）；kge96/104/112 不再追。
+- 产物：run_conc8.sh / run_conc8_kge85.sh / run_conc8_kge96.sh / restart_conc8k85.sh / restart_conc8k96.sh（/home/ft/kt34/）；
+  kt_mask_k{64,85,96}.pt 全留档；Redmine #344 journal 两连（kge96 试验启动 + OOM 阴性结论）。
