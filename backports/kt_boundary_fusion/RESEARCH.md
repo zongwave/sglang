@@ -274,3 +274,24 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   修复方向=消减 staging/回调/sync 或跨层 pipeline（kt_ep_wrapper/kt_kernel 域）。
 - 产物：.34 /tmp/cpu_{expert_bench,slots_test,batch_test,breakdown,phase_run,tp9_test,defer_probe}.py
   + benchmark_kt_ep.py（scp 自 fork）；trace carfix/swap2 json。
+
+---
+
+## [2026-12-27 09:3x UTC] .34 生产相位定论 + kge/tp9 双否决 + CPU-带宽墙（本轮）
+- 生产相位（KT_MOE_PHASE_TIMING, boot_phase_20261227_072434_34.log）：
+  tp0（512 行,QK_K=256×2 block）gateup=334.6µs + down=123µs ≈ 0.47ms CPU forward 墙；tp1-7（256 行）≈0.30ms；
+  gateup ~34-39GB/s/分区 = DDR fp4 权重读带宽上界 → **CPU forward 带宽受限**（非计算）。
+- **A/B 全否决**：
+  1) threadpool_count=9（9×256 均衡计算）→ ITL 48.7/42.8/44.1ms(≈21-23tps) 更差（boot_tp9_20261227_074029_34.log）：
+     相位 tp0-7 gateup≈211µs（均衡生效）但 tp8（第9分区落已占 NUMA）gateup=375µs+down=205µs 成新墙 → 8-NUMA 上 9 子池必争 DDR。
+  2) kge 96/128 CLI → 启动 OOM 且无路由收益：kt_ep_wrapper `_init_kt_gpu_experts_masks` 以 /home/ft/kt34/kt_mask.pt
+     （40×384, kge/layer=64, 频次型覆盖率 83.3%）为准，CLI `--kt-num-gpu-experts` 只扩 GPU 权重分配不改 mask
+     → 白占显存（kge128 OOM 77GB used, boot_kge128_20261227_075848_34.log；kge96+mem0.55 亦崩）。
+     要真调 kge 需 regenerated mask（backports/kt_ep_freq_mask_0523/gen_mask.py）+ 显存封顶 ~kge85；单路由早覆 83%
+     已 ~1 CPU 专家/token，kge 再涨收益 <5%。
+- **重建均衡切分（8×288，去 tp0 双 block）评估**：理论省 ~0.12ms/层(~15%)，但部署 .so（md5 6902fb1b）基于更近
+  llama.cpp+补丁链（fork pin a94e6ff8 过旧；kvcache-ai c98733126 + KT_IQK_LEGACY_Q8/KT_MOE_PHASE_TIMING/KT_LLAMAFILE_TP_BLOCK 系），
+  复现漂移风险高 + 需 golden；纯 config/dom 无此杠杆 → **不阻塞但不建议本轮重建**。
+- **真实文本 vs 随机 token**（bench_realtxt.py, boot_restore6_20261227_082721_34.log）：txt≈38.6-39.6ms vs rand≈36.1-36.9ms，
+  差异 <5% → 路由专家数不是吞吐主变量；固定 per-layer host 成本/CPU 调度主导。
+- 现场：event_loop_overlap scheduler（enable_overlap=True），已加 site-packages 逐步计时（step_timing.log, file-gated）。
