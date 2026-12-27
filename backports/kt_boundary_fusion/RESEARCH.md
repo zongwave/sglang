@@ -100,3 +100,17 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   4. 风险：kt MoE runner 的 `MoEOutput` 非 `FlashInferTrtllmDeferredFinalizeOutput` ⇒ 融合路径可能不 engage
      （count 不降/输出错即回滚，回滚 = 去 env + 还原备份）
 - 关键未知（窗口实测定）：kt 的 MoE 输出是否能进 `run_moe_post` 的 deferred-collective 分支。
+
+## B 补丁 .34 实测定论（2026-12-27 00:2x UTC）— golden PASS 但 collective 未降，回滚
+- 部署：deploy_b_patch.sh apply（md5 05bbfbed + env）→ boot OK（boot_b_20261227_001508_34.log）。
+- **golden**：cmp e0_b34 vs b_fused = **VERDICT PASS（4/4，token 100% 一致，max_lp=0.0000）**。
+- **collective 计数**（decode 探针，trace_r?_2912790.json）：
+  AllReduce 1660/20 = **83/step**（E0=84）+ AllGather 1/step → **未降**。
+  `_mhc_post_split_h_kernel` 1600/20=80/step 已生效 ⇒ fused post 计算路径 engage，但**comm 结构没变**。
+- **吞吐**（fast bench）：avgITL 42.5/38.4ms（含 fresh-boot 因素）vs E0 31.6/32.3ms → **反降方向**。
+- **根因（决定性）**：`run_moe_post` 的 deferred-collective 分支要求
+  `is_deferred_finalize(out.routed)` = `FlashInferTrtllmDeferredFinalizeOutput`；**kt MoE runner 不产该类型**
+  ⇒ MoE post-experts allreduce 仍走 plain post（独立 allreduce），融合无法 engage。
+  存档 gate 只是让 fused post *计算*（mhc_post_split_h）生效，不改 comm。
+- **结论：B 路线在本 kt 栈达不到 40+；已 revert（.34 回 0fa25757 + 去 env，重启基线 boot_base_20261227_003026_34.log）。**
+- 若继续该方向：需让 kt MoE 输出接入 deferred-finalize 融合 collective（runner/kernel 集成，wuyi 域）。
