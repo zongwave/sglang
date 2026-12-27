@@ -354,3 +354,12 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - **裁定**：聚合口径收敛于 **kge85 + conc8 ~44-46 agg tps**（conc16 ≈46 双墙锁死）；kge96/104/112 不再追。
 - 产物：run_conc8.sh / run_conc8_kge85.sh / run_conc8_kge96.sh / restart_conc8k85.sh / restart_conc8k96.sh（/home/ft/kt34/）；
   kt_mask_k{64,85,96}.pt 全留档；Redmine #344 journal 两连（kge96 试验启动 + OOM 阴性结论）。
+
+### 补充：kge85+conc8 新起服务最终复测（2026-12-27 14:0x UTC）→ conc16 ≈50 agg tps
+- kge96 OOM 回退（`cp kt_mask_k85.pt kt_mask.pt`，md5 35455b24）后重起 boot_conc8k85_20261227_134152_34.log，
+  复测真聚合高于旧起平台：
+  conc4=45.4 / 44.5；conc8=48.5 / 48.1；**conc16=50.1 / 49.6 / 49.9 / 50.0 / 49.8（独立多轮，真聚合复现）**。
+- 单流 conc1=26.4 / 23.6 tok/s（真单流口径 ~26 上限与墙分析一致）。
+- 双墙采样（/tmp/util_sust16.log）：TP0 cpu≈99% + GPU3 100%、GPU2 ~30% → 50 agg 为当前硬件双资源墙。
+- **收敛裁定**：.34 两卡 H100 聚合口径 ~50 tok/s（conc16）、单流 ~26；kge85 为显存/带宽甜点上界（kge96 OOM 否决）。
+  如需更高：更多 GPU 容量装 experts / NVLink / 更高 CPU 内存带宽（外部变化）。
