@@ -1622,19 +1622,36 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
 
 
 def create_kt_config_from_server_args(
-    server_args: "ServerArgs", layer_idx: int
+    server_args: "ServerArgs", layer_idx: int, num_experts: Optional[int] = None
 ) -> Optional[KTConfig]:
     """Create KTConfig from ServerArgs if KT is configured.
 
     Args:
         server_args: Global server arguments
         layer_idx: Layer index in the model
+        num_experts: optional expert count of the FusedMoE being built. When a
+            layer routes a different number of experts than the kt mask (e.g.
+            DSPARK MTP/draft stages use 128 vs the main model's 384), the kt
+            wrapper is skipped so the layer runs fully on GPU via its native
+            quant method. This also avoids the 128-vs-384 mask.copy_ crash.
 
     Returns:
         KTConfig if KT is configured, None otherwise
     """
     if server_args.kt_weight_path is None:
         return None
+
+    # DSpark/nextn draft stages must not use the kt wrapper (different expert
+    # count + pure-GPU execution). Detect via the MoE's num_experts vs mask dim.
+    if num_experts is not None:
+        hf_cfg = server_args.get_hf_config()
+        if hasattr(hf_cfg, "text_config"):
+            hf_cfg = hf_cfg.text_config
+        if num_experts > 0:
+            n_mo = getattr(hf_cfg, "n_routed_experts", None) or getattr(hf_cfg, "dspark_n_routed_experts", 0)
+            dspark_ids = getattr(hf_cfg, "dspark_target_layer_ids", None)
+            if dspark_ids and layer_idx < len(dspark_ids) and n_mo and num_experts != n_mo:
+                return None
 
     # Get GPU experts masks (initializes if needed)
     masks = _init_kt_gpu_experts_masks(server_args)
@@ -1643,6 +1660,11 @@ def create_kt_config_from_server_args(
 
     # Get mask for this specific layer
     gpu_experts_mask = masks[layer_idx]
+
+    # Robust catch-all: mask dimension must match the MoE's expert count
+    # (draft layers, arbitrary archs). Skip kt -> native GPU MoE.
+    if num_experts is not None and num_experts != gpu_experts_mask.shape[0]:
+        return None
 
     # Get num_layers from model config (unwrap VL configs)
     hf_config = server_args.get_hf_config()

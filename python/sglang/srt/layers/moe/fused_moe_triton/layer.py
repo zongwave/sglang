@@ -265,7 +265,7 @@ class FusedMoE(torch.nn.Module):
 
         self.quant_method: Optional[FusedMoEMethodBase] = None
         server_args = get_global_server_args()
-        kt_config = create_kt_config_from_server_args(server_args, layer_id)
+        kt_config = create_kt_config_from_server_args(server_args, layer_id, num_experts)
         if kt_config is not None:
             if quant_config is not None:
                 gpu_method = quant_config.get_quant_method(self, prefix)
