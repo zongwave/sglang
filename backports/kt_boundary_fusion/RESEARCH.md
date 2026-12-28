@@ -377,3 +377,6 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   - decode 未回退：conc1=26.5 / conc2=37.0 agg（与 8192 持平）。
 - 意义：**codex 133K 会话重建 16min→7.3min**，直接响应"kt sglang 太慢不好用"。
 - 待验：chunk=32768（boot_c32_20261228_150904_34.log）。产物 /home/ft/kt34/run_c16.sh+restart_c16.sh、longprompt_{64k,133k}.json。
+### 最终生产验证（2026-12-28 16:3x UTC，干净 boot）
+- 133K 冷 prefill 二次独立复测 445s/278.6 tok/s（首测 439s/282.4 一致），decode 不回退。
+- chunk 收敛：16384 最优（24576 与 32768 均 OOM）。生产固化进 run_conc8_kge85.sh/restart_conc8k85.sh。
