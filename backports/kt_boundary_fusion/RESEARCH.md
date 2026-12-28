@@ -405,3 +405,12 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - **显存**：kge85 + draft → weights 91.7%（mem 0.918+ 才起步，KV≈0）；**kge64 + draft → 可用**（weights ~60GB，KV 富余）。draft 权重在 gguf 里没有（blk.0-39 仅 target），只能 HF mtp.* 上 GPU。
 - **结论/建议**：DSPARK+kt 需 sglang 域多轮工程：(a) dspark draft-block 元数据 capture-safe（外部 pinned seq_lens_cpu）、(b) kt MoE 层在 target_verify 图内"hole+host"策略、(c) 验证 accept。**当前判级：本机 DSPARK 不可用，回滚生产 kge85+conc8+chunk16。**
 - 产物：run_dspark.sh/restart_dspark.sh（.34，已留档）；boot_dspark_20261228_18*,*5*_34.log ×3；kt_mask 恢复 kge85（md5 35455b24）。
+
+---
+
+## [2026-12-28 20:5x UTC] DSPARK 再探：real-text/预热/glue-fix 三连 OOM 自撞 → 收敛定性本机不可用（载荷竞态）
+- 动机：修正 #0.7tps 受随机token+serving编译污染的可能 → real-text bench + 预热 + metadata_glue 跳过 dspark draft-block 捕获（部署端已精确回滚）。
+- **载荷自撞 OOM（决定性新增证据）**：kge64 DSPARK boot #4/#5/#6 三连败，同签名 —— GPU 上同刻两 CUDA context ≈ 43.6GB（已完成 target+draft 全量加载）+ 35.2GB（目标模型 MHC prewarm 途中的 partial 加载）→ 78.8/79.18GB 顶穿，崩溃点 deepseek_v4.py:5210 `_prewarm_mhc_kernels → mhc_pre torch.empty(20MB)`。唯一幸存 boot #3（1-in-4）。→ 判定：.34 DSPARK 加载路径存在并发双加载竞态（engram host table 96GB×2 prewarm 加剧），非简单"重试即过"。
+- boot 产物：boot_dspark_20261228_{195733,200833,201916}_34.log（OOM 实证）。
+- **收敛定性**：DSPARK on .34 不可用：(a) 加载 3/4 OOM 自撞；(b) 幸存 boot verify CUDA-graph × kt host-node 冲突 → 全 eager；(c) target_verify graph capture 782s → boot 25min。60+ 单流 = 架构墙。
+- 下一步（若续）：根因应优先查 scheduler 启动 worker/设备映射（双加载竞态），先于 verify 图 × kt 桥接；或换硬件。
