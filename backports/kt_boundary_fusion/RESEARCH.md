@@ -414,3 +414,16 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - boot 产物：boot_dspark_20261228_{195733,200833,201916}_34.log（OOM 实证）。
 - **收敛定性**：DSPARK on .34 不可用：(a) 加载 3/4 OOM 自撞；(b) 幸存 boot verify CUDA-graph × kt host-node 冲突 → 全 eager；(c) target_verify graph capture 782s → boot 25min。60+ 单流 = 架构墙。
 - 下一步（若续）：根因应优先查 scheduler 启动 worker/设备映射（双加载竞态），先于 verify 图 × kt 桥接；或换硬件。
+
+---
+
+## [2026-12-28 23:4x UTC] DSPARK 引擎级收尾（clean-boot 实证）：verify 图已正常 replay + 接受率 50%，但 kt CPU 路径使 block 经济仍亏损 → 60+ 在 .34 sglang 域彻底闭合
+- **先澄清载荷 OOM**：boot #7（完全 drain 后启动）干净通过原崩溃点 → 先前 #4/#5/#6 三次 OOM = 重启卫生问题（上一进程残留 70GB 未释放，sampler 实证 pid 2017753 为 dying 残留），非引擎缺陷。DSPARK 干净启动可靠。
+- **关键实证（boot_dspark_20261228_231333_34.log，health 200，0 glue errors，cuda graph: True）**：
+  - verify CUDA graph **正常 replay**（非 eager fallback）——上一轮"metadata glue 失败→全 eager"在本 boot 未发生（可能此前被我删除补丁+干净图捕获）。
+  - **accept len 2.3-6.0 / accept rate 0.27-1.00** —— 接受率良好（~50%）。
+  - 但 **Decode batch gen throughput 仅 4-17 tps（峰值 46.6 @ accept 6.0/rate 1.00）**；real-text benas 持续 ~5-8 tps。
+  - **DSPARK 模式 prefill 崩到 3-8 tok/s**（非 DSPARK chunk16 为 280-580）——prefill 也坏。
+  - 根因：verify 6-token 全网前向 × 40 层 kt host-node + draft + accept ≈ 130-200ms/step ≈ 5× 普通 decode step（38ms）；kt CPU 专家路径对 block 不摊销（per-layer host + CPU 与 token 数近线性）→ **block 因子(5-6) ≈ step 成本因子(~5)，DSPARK 净收益 ≈ 1×，实际 ~0.3×（含间隙）**。
+- **结论（引擎级、可证伪）**：DSPARK+kt on .34 单流上限 = 普通 decode（~26 tps）附近，实测 5-8 tps（prefill 更坏）。**60+ 在 sglang 侧无解** —— sglang 能给的（graph replay、接受率）都给了，墙在 ktransformers CPU/主机路径。
+- **剩余唯一引擎杠杆**：ktransformers C++ host-node/cpu 路径（per-layer ~0.75ms 固定握手：cudaLaunchHostFunc×2 + D2H×4 + worker wake + H2D + merge），削减 → 对普通 decode（26 tps）与 DSPARK 同时生效。已在 sglang-zw main；sglang 侧无连续 decode 步实现（num_continuous_decode_steps 仅 arg 无实现）。
