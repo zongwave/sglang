@@ -389,3 +389,19 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - **cpuinfer 128 负向**（0.7 vs 24-28）确认 96 为正确值；threadpool8 正确。
 - **最终闭环**：decode 单流 24-28 tps = .34 + kt LLAMAFILE 单 rank CPU 专家的架构墙；现役 32 flag 穷尽。wuyi 跨 rank CPU 专家分摊（规格已落 Redmine #344 供实施）是唯一路径。
 - 现役最优确认：kge85+conc8+chunk16384+cpuinfer96+threadpool8，health 200，133K prefill 16→7.4min。
+
+---
+
+## [2026-12-28 19:4x UTC] DSPARK 自推测解码打通（128v384 修复）但验证步 CUDA-graph × kt MoE 冲突，4x 实测 → 回滚生产（关键探索记录）
+- **动机**：decode 单流 60+ 的最后架构路径 = DSPARK 自推测（模型原生带 mtp 3 层 dspark_target_layer_ids=[37,38,39]，128 experts/层，gamma=5）——固定 per-layer host-node 墙按"步"摊销。
+- **修复 128v384（本轮核心交付）**：dspark MTP 层 128 专家 vs kt mask/gguf 384 专家 → `experts_base.py:444 mask.copy_` 崩。修复 = `kt_ep_wrapper.py::create_kt_config_from_server_args` 在 speculative scope 直接 return None（dspark 层走原生 GPU mxfp4 MoE，权重来自 HF checkpoint `mtp.*`）。
+  - 部署侧（.34 site-packages，bbox963 系）：`if get_flags().moe.in_speculative_scope: return None`（已备份 .bak_dspark_20261228）。
+  - fork main（2550L 系）：FusedMoE 传 num_experts + mask 维度不匹配即跳过 → commit 8fd142440。
+- **成果**：DSPARK 自推测**成功 boot + 输出正确**（E2E "OK" 实测通过）。模型 = DeepseekV4ForCausalLMDSpark，gamma=5，verify_num_draft_tokens=6，draft mem 6.82GB。
+  - 启动 1472s（其中 target_verify CUDA graph capture 782s + draft_verify 191s + 权重 477s）——25min boot 是 DSPARK 的额外代价。
+- **硬阻塞（性能）**：单并发即时 **0.7 tps**（ITL 296ms，比非 DSPARK 26 tps 慢 ~40×）！
+  - 根因链：`Metadata glue-graph capture failed for key (1,'5','5')` —— `deepseek_v4_backend.py:2216 init_forward_metadata_dspark_draft_block` 在 torch.cuda.graph 语境下对 device tensor 做 `seq_lens.tolist()`（CPU<->CUDA copy during capture 非法）→ 全仓 eager metadata prep → verify CUDA graph 不生效 → 每 verify 步全 eager（6-token target 前向 × 40 层 kt host-node + draft propose + accept）≈ 数百 ms~s。
+  - 本质：**DSPARK 的性能模型 = verify 整模型一次 CUDA graph replay；kt CPU-expert MoE 逐层 host-node 无法入图——两者架构性冲突**（与 DSPARK 12-27 的判断一致，只是从"构建崩"推进到"能跑但慢"）。
+- **显存**：kge85 + draft → weights 91.7%（mem 0.918+ 才起步，KV≈0）；**kge64 + draft → 可用**（weights ~60GB，KV 富余）。draft 权重在 gguf 里没有（blk.0-39 仅 target），只能 HF mtp.* 上 GPU。
+- **结论/建议**：DSPARK+kt 需 sglang 域多轮工程：(a) dspark draft-block 元数据 capture-safe（外部 pinned seq_lens_cpu）、(b) kt MoE 层在 target_verify 图内"hole+host"策略、(c) 验证 accept。**当前判级：本机 DSPARK 不可用，回滚生产 kge85+conc8+chunk16。**
+- 产物：run_dspark.sh/restart_dspark.sh（.34，已留档）；boot_dspark_20261228_18*,*5*_34.log ×3；kt_mask 恢复 kge85（md5 35455b24）。
