@@ -363,3 +363,17 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 - 双墙采样（/tmp/util_sust16.log）：TP0 cpu≈99% + GPU3 100%、GPU2 ~30% → 50 agg 为当前硬件双资源墙。
 - **收敛裁定**：.34 两卡 H100 聚合口径 ~50 tok/s（conc16）、单流 ~26；kge85 为显存/带宽甜点上界（kge96 OOM 否决）。
   如需更高：更多 GPU 容量装 experts / NVLink / 更高 CPU 内存带宽（外部变化）。
+
+---
+
+## [2026-12-28 15:0x UTC] 新维度突破：prefill chunk 8192→16384，长 ctx prefill 减半（codex 主痛点）
+- 历史优化全聚焦 decode；**prefill chunked-prefill-size 从未系统扫**。同 0.85ms/层 host 固定开销，
+  chunk 越大每 token 摊越少 → 长上下文 prefill 吞吐随 chunk 大幅提升。
+- 实测（kge85+conc8，只改 chunked-prefill-size=16384，--max-prefill-tokens=32768）：
+  | 上下文 | chunk8192(旧) | chunk16384(新) | 提升 |
+  |---|---|---|---|
+  | 62K 冷 prefill | 279.5 tok/s (222s) | 586.9 tok/s (105.6s) | +110% |
+  | 133K 冷 prefill (codex) | ~16.2min (972s) | 7.3min (439s)=282.4 tok/s | 减半 |
+  - decode 未回退：conc1=26.5 / conc2=37.0 agg（与 8192 持平）。
+- 意义：**codex 133K 会话重建 16min→7.3min**，直接响应"kt sglang 太慢不好用"。
+- 待验：chunk=32768（boot_c32_20261228_150904_34.log）。产物 /home/ft/kt34/run_c16.sh+restart_c16.sh、longprompt_{64k,133k}.json。
