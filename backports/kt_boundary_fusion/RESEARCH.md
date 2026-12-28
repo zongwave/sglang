@@ -380,3 +380,12 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 ### 最终生产验证（2026-12-28 16:3x UTC，干净 boot）
 - 133K 冷 prefill 二次独立复测 445s/278.6 tok/s（首测 439s/282.4 一致），decode 不回退。
 - chunk 收敛：16384 最优（24576 与 32768 均 OOM）。生产固化进 run_conc8_kge85.sh/restart_conc8k85.sh。
+
+---
+
+## [2026-12-28 18:3x UTC] decode 单流终极盘点 + KV 上限确认
+- **KV 显存硬上限实测**：256K 输入被拒（`exceeds maximum allowed (140282 tokens)`）→ fp8 KV 在 0.85×2×80GB 下 ~140K 上限；codex 133K 接近上限（解释了为何 133K 是最常规模）。
+- **decode 连续步**：`.34` server_args 无 `num_continuous_decode_steps` 字段、scheduler 无实现（fork 也未接入）→ 该路径在 .34 入口关闭。
+- **cpuinfer 128 负向**（0.7 vs 24-28）确认 96 为正确值；threadpool8 正确。
+- **最终闭环**：decode 单流 24-28 tps = .34 + kt LLAMAFILE 单 rank CPU 专家的架构墙；现役 32 flag 穷尽。wuyi 跨 rank CPU 专家分摊（规格已落 Redmine #344 供实施）是唯一路径。
+- 现役最优确认：kge85+conc8+chunk16384+cpuinfer96+threadpool8，health 200，133K prefill 16→7.4min。
