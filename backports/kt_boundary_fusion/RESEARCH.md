@@ -446,3 +446,11 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
 **下一步（需人/资源决策）**
 (a) 对齐 .so 构建（复现 12-25 二进制基线）后在产线跑 direct-callback A/B —— 若 host-node fire 为主成分，理论单并发 ~50-62tps；
 (b) GPU 侧 graph 节点融合 / 多流 device-poll（wk 域工程，彻底去 host-node）。
+
+## 2026-12-29 02:3x UTC：decode 真墙定位 = TP AllReduce（fusion 被硬件禁掉）；60+ 主路径 = TP1+流行度 mask（qc/.34）
+- **推翻 12-27 的 host-node 结论**：nsys decode trace 实测 296ms 窗口内 336 次 raw `ncclDevKernel_AllReduce_Sum_bf16_RING_LL` = 271ms（91.7%），37-42 次/step（≈40层×1），p90=771µs / max 63.7ms STALL，AllReduce 间隙 p50=0（全串行）。**decode 墙 = 每层 TP AllReduce over PCIe（无 NVLink）。**
+- **fusion 未生效根因（决定性，boot log 1271 行）**：sglang 对 DeepseekV4 自动选 FlashInfer AllReduce Fusion（backend=auto→trtllm），但 preflight 调 `cuMulticastGetGranularity` 在 **H100-PCIe（无 NVLink）** 上 CUDA_ERROR_NOT_SUPPORTED(801) → `Skipping allreduce fusion` → 走 raw ring-LL。另有 `multimem all-gather disabled (no multicast for world_size=2)`。→ 本机 fusion 被硬件拓扑禁用，非版本 bug。
+- **customAR 崩溃机理澄清**：去掉 --disable-custom-all-reduce 的崩溃 = sglang custom-all-reduce × CUDA graph capture 冲突（illegal mem 浮出 fp8 MoE quant），与 fusion skip 无关。勿重开该 flag。
+- **内存/模型账**：gguf 305GB，专家 ~288GB MXFP4（18.8MB/专家·层），dense ~17.6GB；GPU 专家 FP4→FP8（17.7MB/专家·层）；kt_mask.pt=85/层；TP2 每 rank 复制同一 85/层 ⇒ kge96 OOM 获完整解释。
+- **主路径（待执行）**：TP1 单卡（GPU2,kge48,ctx131k）消除全部 AllReduce + **路由流行度 mask**（kt_ep_wrapper 记录器已武装，route_enable 开关，dump /tmp/kt_routing_counts.pt）降 CPU 专家命中。脚本 run_server_34_tp1d.sh 已备。
+- **备选代码路径（fork patch 候选）**：flashinfer 0.7.2 提供 `PcieIpcAllReduceWorkspace` / `AllReduceStrategyType`（NCCL/ONESHOT/TWOSHOT…），可在 `flashinfer_comm_fusion.py` 的 NVLink preflight 失败时回退 PCIe/IPC workspace，让非 NVLink 机也能启用融合 allreduce（保 kge85、多卡）。
