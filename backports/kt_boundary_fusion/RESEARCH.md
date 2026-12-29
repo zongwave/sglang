@@ -427,3 +427,22 @@ trace（.34 探针）：`ncclDevKernel_AllReduce 1743 / cudaGraphLaunch 20` → 
   - 根因：verify 6-token 全网前向 × 40 层 kt host-node + draft + accept ≈ 130-200ms/step ≈ 5× 普通 decode step（38ms）；kt CPU 专家路径对 block 不摊销（per-layer host + CPU 与 token 数近线性）→ **block 因子(5-6) ≈ step 成本因子(~5)，DSPARK 净收益 ≈ 1×，实际 ~0.3×（含间隙）**。
 - **结论（引擎级、可证伪）**：DSPARK+kt on .34 单流上限 = 普通 decode（~26 tps）附近，实测 5-8 tps（prefill 更坏）。**60+ 在 sglang 侧无解** —— sglang 能给的（graph replay、接受率）都给了，墙在 ktransformers CPU/主机路径。
 - **剩余唯一引擎杠杆**：ktransformers C++ host-node/cpu 路径（per-layer ~0.75ms 固定握手：cudaLaunchHostFunc×2 + D2H×4 + worker wake + H2D + merge），削减 → 对普通 decode（26 tps）与 DSPARK 同时生效。已在 sglang-zw main；sglang 侧无连续 decode 步实现（num_continuous_decode_steps 仅 arg 无实现）。
+
+## 2026-12-29：单并发固定开销墙定位（ctx 无关实证）+ direct-callback 试刀纪录（qc/.34）
+
+**结论 1 —— decode ITL 与上下文无关（attention 非瓶颈）**
+- ctx-sweep（out=96 warm，kge85/conc8/chunk16/cpuinfer96）：plen 256=33.0ms / 4K=35.1 / 32K=33.7 / 100K=33.5ms ITL。
+- 每层 ~0.83ms（33.3/40），100% 为固定 per-layer 机制开销：host-node 触发 + D2H + LLAMAFILE CPU forward（~0.25ms，带宽受限）+ 固定小 kernel + CUDA graph 层间序列化。
+- 含义：DSPARK verify/长上下文 ATT 都不救 decode；唯一结构杠杆在「减少每层 host-node 往返」。
+
+**结论 2 —— 纯 CPU-forward 带宽下界**
+- top6×40层⇒~2.8GB/step 权重读取，纯 forward 0.25ms/层（内存带宽受限）；调度+同步+拷贝把单层推到 0.6-1.0ms。B=6 块验证线性到 ~4.2ms/层 → speculative 不摊销，判死。
+
+**direct-callback 试刀（→ ktransformers_zw branch wz/research-cuda-direct-callback commit 0ef7fbb）**
+- 镜像 Ascend: C++ launch_cuda_graph_forward（单 host-node 内联 forward，去 TaskQueue/去 sync host-node），python 侧 KT_DIRECT_CUDA_FORWARD=1 门控 + capture 检测。
+- 微基准（图内单层隔离）：direct 0.96 vs old 1.04ms（~8%）。微 harness 的 torch.cuda.graph 不触发 host-node（outp=0），离线下正确性未闭环。
+- 生产启用 00:32 segfault（Multi-thread loading shards 17%，exit -11），研判为 .so 重建与 12-25 产线二进制的构建标记不一致；已回滚并恢复生产（boot_…_004256，health 200，基线不变）。未在产线开启。
+
+**下一步（需人/资源决策）**
+(a) 对齐 .so 构建（复现 12-25 二进制基线）后在产线跑 direct-callback A/B —— 若 host-node fire 为主成分，理论单并发 ~50-62tps；
+(b) GPU 侧 graph 节点融合 / 多流 device-poll（wk 域工程，彻底去 host-node）。
